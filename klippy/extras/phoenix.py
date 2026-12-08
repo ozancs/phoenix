@@ -603,12 +603,17 @@ class Phoenix:
             self._demo_move(plan["lift"], self.z_speed)
             if mode == "XY":
                 self._demo_progress("homing", "Homing X and Y. Z stays at the clearance height.")
+                before = self._z_frame()
                 self.gcode.run_script_from_command("G28 X Y")
                 self.toolhead.wait_moves()
                 if not self._demo_heaters_off():
                     raise ValueError("Homing enabled a heater. Stop the demo and review the homing configuration.")
-                if abs(self.toolhead.get_position()[2] - plan["lift"][2]) > .01:
-                    raise ValueError("Homing changed Z. Exit the demo and check the homing configuration.")
+                try:
+                    z = self._checked_xy_homing_z(before, plan["lift"][2])
+                except ValueError as exc:
+                    raise ValueError("%s. Exit the demo and check the homing configuration." % exc)
+                if z > plan["lift"][2] + .01:
+                    self._demo_move(list(plan["park"][:2]) + [z], min(self.travel_speed, 30.))
             else:
                 self._demo_progress("keeping_position", "Using the existing home position. No homing command is sent in this demo path.")
                 self.toolhead.dwell(1.)
@@ -1369,6 +1374,41 @@ class Phoenix:
         if not self._mesh_matches():
             raise ValueError("Saved bed mesh is unavailable or changed; do not re-probe over the print")
 
+    def _z_frame(self):
+        """Logical Z and each Z stepper's commanded travel, after queued moves."""
+        self.toolhead.wait_moves()
+        flush = getattr(self.toolhead, "flush_step_generation", None)
+        if flush is not None:
+            # Steps exist once moves ran; flushing makes that explicit (as
+            # Klipper's own set_position does) and holds in batch mode too.
+            flush()
+        try:
+            steppers = [s for s in self.toolhead.get_kinematics().get_steppers()
+                        if s.get_name().startswith("stepper_z")]
+            travel = [s.get_mcu_position() * s.get_step_dist() for s in steppers]
+        except Exception:
+            travel = []
+        return self.toolhead.get_position()[2], travel
+
+    def _checked_xy_homing_z(self, before, lift_z):
+        """Z after an XY homing routine. Refuse a lost, lowered or rewritten Z.
+
+        homing_override set_position_z rewrites Z on every G28 without moving
+        it; only the Z stepper travel shows whether the coordinate still holds.
+        """
+        if "z" not in self.toolhead.get_status(self.reactor.monotonic())["homed_axes"]:
+            raise ValueError("XY homing cleared the Z position")
+        z, travel = self._z_frame()
+        z0, travel0 = before
+        if travel and len(travel) == len(travel0):
+            if any(abs((t1 - t0) - (z - z0)) > 0.02 for t0, t1 in zip(travel0, travel)):
+                raise ValueError("XY homing rewrote the Z position (homing_override set_position_z?)")
+        elif abs(z - lift_z) > 0.01:
+            raise ValueError("XY homing changed Z")
+        if z < lift_z - 0.01:
+            raise ValueError("XY homing lowered Z")
+        return z
+
     def _move_machine(self, xyz, speed):
         if self.phase == "blocked":
             raise ValueError(self.error)
@@ -1404,17 +1444,12 @@ class Phoenix:
             xyz = self.plan["assumed"]
             self.gcode.run_script_from_command("SET_KINEMATIC_POSITION X=%.9f Y=%.9f Z=%.9f" % tuple(xyz))
             self._move_machine(self.plan["lift"], self.z_speed)
+            before = self._z_frame()
             self.home_xy.run_gcode_from_command()
-            # Homing overrides must not lower Z, lose Z or disable motors. A
-            # safe_z_home z_hop may lift higher: travel there, then lower at park.
-            homed = self.toolhead.get_status(self.reactor.monotonic())["homed_axes"]
-            if "z" not in homed:
-                raise ValueError("XY homing macro cleared the Z position")
-            z = self.toolhead.get_position()[2]
-            if z < self.plan["lift"][2] - 0.01:
-                raise ValueError("XY homing macro lowered Z")
+            # A safe_z_home z_hop may lift higher: travel there, lower at park.
+            z = self._checked_xy_homing_z(before, self.plan["lift"][2])
             if z > self.plan["lift"][2] + 0.01:
-                self._move_machine(self.plan["park"][:2] + [z], self.travel_speed)
+                self._move_machine(list(self.plan["park"][:2]) + [z], self.travel_speed)
             self._move_machine(self.plan["park"], self.travel_speed)
             self.phase = "prepared"
             self._event("prepared")

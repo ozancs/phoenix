@@ -22,6 +22,22 @@ class ExcludeObject:
                 "current_object": self.current_object}
 
 
+class ZStepper:
+    """Commanded Z travel; a coordinate rewrite changes only the offset."""
+
+    def __init__(self, toolhead):
+        self.toolhead, self.offset = toolhead, 0.
+
+    def get_name(self):
+        return "stepper_z"
+
+    def get_step_dist(self):
+        return 0.0025
+
+    def get_mcu_position(self):
+        return int(round((self.toolhead.position[2] + self.offset) / 0.0025))
+
+
 class BatchFindingTests(unittest.TestCase):
     def setUp(self):
         self.base = test_adapter.AdapterTests()
@@ -129,8 +145,14 @@ class BatchFindingTests(unittest.TestCase):
             p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
         self.assertEqual(p.phase, "blocked")
 
+    def z_stepper(self):
+        stepper = ZStepper(self.printer.toolhead)
+        self.printer.toolhead.get_kinematics = lambda: SimpleNamespace(get_steppers=lambda: [stepper])
+        return stepper
+
     def test_xy_homing_z_hop_above_lift_is_accepted(self):
         # safe_z_home z_hop larger than the lift: G28 X Y raises Z further.
+        self.z_stepper()
         p = self.base.interrupted()
 
         def home_xy():
@@ -144,12 +166,17 @@ class BatchFindingTests(unittest.TestCase):
         self.assertEqual(moves[-2], [park[0], park[1], park[2] + 5.])
         self.assertEqual(moves[-1], park)
 
-    def refused_xy_homing(self, position, homed, message):
+    def refused_xy_homing(self, position, homed, message, rewrite=0.):
+        stepper = self.z_stepper()
         p = self.base.interrupted()
 
         def home_xy():
             if position:
                 self.printer.toolhead.position = list(position)
+            if rewrite:
+                # homing_override set_position_z: coordinate moves, motor does not.
+                self.printer.toolhead.position[2] += rewrite
+                stepper.offset -= rewrite
             self.printer.toolhead.homed_axes = homed
         p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
         with self.assertRaisesRegex(ValueError, message):
@@ -158,6 +185,18 @@ class BatchFindingTests(unittest.TestCase):
 
     def test_xy_homing_that_lowers_z_is_refused(self):
         self.refused_xy_homing([0., 0., 1., 0.], "xyz", "lowered Z")
+
+    def test_xy_homing_that_rewrites_z_upward_is_refused(self):
+        self.refused_xy_homing(None, "xyz", "rewrote the Z position", rewrite=4.4)
+
+    def test_xy_homing_without_stepper_data_must_keep_z(self):
+        p = self.base.interrupted()
+
+        def home_xy():
+            self.printer.toolhead.position[2] += 5.
+        p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
+        with self.assertRaisesRegex(ValueError, "XY homing changed Z"):
+            p.cmd_PREPARE(Command())
 
     def test_xy_homing_that_unhomes_z_is_refused(self):
         self.refused_xy_homing(None, "xy", "cleared the Z position")
