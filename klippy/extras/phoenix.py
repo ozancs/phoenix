@@ -16,7 +16,7 @@ from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, dige
                            demo_plan, recovery_plan, verify_file, capture_motion_evidence,
                            assess_evidence, run_disk_task, initialize_recording)
 
-VERSION = "0.4.14"
+VERSION = "0.4.15"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
@@ -221,7 +221,8 @@ class Phoenix:
         # Klipper's idle_timeout (default 10 min) runs M84 and blocks recovery.
         idle = self.printer.lookup_object("idle_timeout", None)
         current = getattr(idle, "idle_timeout", None)
-        if self.idle_saved is not None or not isinstance(current, (int, float)):
+        # Kalico allows 0 (timeout disabled); never turn a disabled timeout on.
+        if self.idle_saved is not None or not isinstance(current, (int, float)) or current <= 0:
             return
         if current < self.recovery_idle_timeout:
             self.idle_saved = current
@@ -782,6 +783,7 @@ class Phoenix:
         fans["fan"] = self._status("fan").get("speed", 0.)
         objects = self._status("exclude_object")
         exclusions = list(objects.get("excluded_objects", []) or [])
+        definitions = objects.get("objects") or []
         if objects.get("current_object") and objects.get("current_object") in exclusions:
             # Inside an excluded object the G-code position is virtual; resuming
             # here would print the excluded object. Earlier checkpoints stay usable.
@@ -801,7 +803,7 @@ class Phoenix:
             "z_above_layer": (None if self.layer_z is None else
                               self.move.get_status()["gcode_position"][2] - self.layer_z),
             "position_kind": "commanded_not_measured", "mesh_id": mesh_id,
-            "_mesh_record": mesh_record,
+            "_mesh_record": mesh_record, "_objects": definitions,
             "motion_evidence": evidence,
             "extruder_target": extruder.get("target", 0.),
             "bed_target": self._status("heater_bed").get("target", 0.),
@@ -860,9 +862,13 @@ class Phoenix:
             with self.gcode.get_mutex():
                 snapshot = self._snapshot()
             mesh_record = snapshot.pop("_mesh_record", None) if snapshot else None
+            definitions = snapshot.pop("_objects", None) if snapshot else None
             if snapshot and snapshot["offset"] < self.job["file"]["size"]:
                 self._note_max_z(snapshot["machine_position"][2])
                 self.job.setdefault("meshes", {})[snapshot["mesh_id"]] = mesh_record
+                if definitions and definitions != self.job.get("objects"):
+                    # Stored once per job so recovery can list objects again.
+                    self.job["objects"] = json.loads(canonical(definitions).decode("ascii"))
                 if (not self.job["checkpoints"] or
                         snapshot["offset"] != self.job["checkpoints"][-1]["offset"]):
                     self.job["checkpoints"].append(snapshot)
@@ -929,7 +935,10 @@ class Phoenix:
         """Phoenix failure must not cancel the user's virtual-SD print."""
         self.active = False
         self.phase, self.reason = "blocked", "recovery_off"
-        self.error = "Phoenix: recovery off for this print. " + str(message)
+        message = str(message).rstrip()
+        if message and message[-1] not in ".!?":
+            message += "."
+        self.error = "Phoenix: recovery off for this print. " + message
         self.recovery_off_file = self.active_file = getattr(self.vsd, "current_file", None)
         self.job, self.plan, self.selected = None, None, 0
         self.checks = {key: False for key in CHECKS}
@@ -1455,6 +1464,48 @@ class Phoenix:
                     raise ValueError("Unsupported generic fan name")
                 self.gcode.run_script_from_command("SET_FAN_SPEED FAN=%s SPEED=%.9f" % (fan_name, value))
 
+    def _object_definitions(self):
+        """Recorded EXCLUDE_OBJECT_DEFINE data that can be replayed safely."""
+        result = []
+        for obj in self.job.get("objects") or []:
+            try:
+                name = obj["name"]
+                if not isinstance(name, str) or not OBJECT_NAME.fullmatch(name):
+                    continue
+                args = ["NAME=" + name]
+                if obj.get("center") is not None:
+                    center = [float(v) for v in obj["center"]]
+                    if len(center) != 2 or not all(math.isfinite(v) for v in center):
+                        continue
+                    args.append("CENTER=%r,%r" % tuple(center))
+                if obj.get("polygon") is not None:
+                    polygon = [[float(v) for v in point] for point in obj["polygon"]]
+                    if any(len(point) != 2 or not all(math.isfinite(v) for v in point)
+                           for point in polygon):
+                        continue
+                    args.append("POLYGON=" + json.dumps(polygon, separators=(",", ":")))
+                result.append(" ".join(args))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return result
+
+    def _restore_objects(self):
+        # _reset_file cleared exclude_object state. Define the objects again so
+        # interfaces can still exclude them, then re-apply recorded exclusions.
+        excluded = self.target.get("excluded_objects", [])
+        if self.printer.lookup_object("exclude_object", None) is None:
+            return
+        for definition in self._object_definitions():
+            self.gcode.run_script_from_command("EXCLUDE_OBJECT_DEFINE " + definition)
+        for name in excluded:
+            self.gcode.run_script_from_command("EXCLUDE_OBJECT NAME=%s" % name)
+        exclude = self.printer.lookup_object("exclude_object")
+        if getattr(exclude, "next_transform", None) is not None and                 hasattr(exclude, "initial_extrusion_moves"):
+            # Klipper never skips the first 5 extrusion moves after its transform
+            # loads (start-of-print priming). Mid-print, that would print part of
+            # an excluded object, so the exclusion must apply immediately.
+            exclude.initial_extrusion_moves = 0
+
     def cmd_RESUME(self, gcmd):
         self._require(gcmd, ("prepared",))
         if gcmd.get_int("CLEANED", 0) != 1 or gcmd.get_int("PATH_CLEAR", 0) != 1:
@@ -1498,9 +1549,7 @@ class Phoenix:
             self.vsd._load_file(gcmd, self.job["file"]["relative_path"], check_subdirs=True)
             self.vsd.file_position = self.target["offset"]
             self.vsd.next_file_position = self.target["offset"]
-            # _reset_file cleared exclude_object state; re-apply recorded exclusions.
-            for name in self.target.get("excluded_objects", []):
-                self.gcode.run_script_from_command("EXCLUDE_OBJECT NAME=%s" % name)
+            self._restore_objects()
             self.job["paused_position"] = None
             pause = self.printer.lookup_object("pause_resume", None)
             if pause:
