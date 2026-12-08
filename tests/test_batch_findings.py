@@ -82,6 +82,94 @@ class BatchFindingTests(unittest.TestCase):
                             {"name": "OK_1", "polygon": [[1., 2.], [3., 4.]]}]
         self.assertEqual(p._object_definitions(), ["NAME=OK_1 POLYGON=[[1.0,2.0],[3.0,4.0]]"])
 
+    def test_bad_object_definitions_never_stop_recording(self):
+        exclude = ExcludeObject()
+        exclude.objects = [{"name": "PART_A", "center": [70., float("inf")]}]
+        exclude.current_object = "PART_A"
+        self.printer.objects["exclude_object"] = exclude
+        p = self.printing()
+        self.printer.sd.file_position = 20
+        p._sample(100.)  # canonical JSON refuses inf: definitions are skipped.
+        self.assertTrue(p.active)
+        self.assertIsNone(p.error)
+        self.assertEqual(p.job["checkpoints"][-1]["offset"], 20)
+
+    def test_object_definition_error_does_not_block_resume(self):
+        exclude = ExcludeObject()
+        exclude.excluded_objects = ["PART_B"]
+        self.printer.objects["exclude_object"] = exclude
+        original = self.printer.gcode.run_script_from_command
+
+        def run(script):
+            if script.startswith("EXCLUDE_OBJECT_DEFINE"):
+                raise ValueError("bad definition")
+            original(script)
+        self.printer.gcode.run_script_from_command = run
+        p = self.base.interrupted()
+        p.job["objects"] = [{"name": "PART_A"}]
+        p.job["checkpoints"][-1]["excluded_objects"] = ["PART_B"]
+        p.cmd_PREPARE(Command())
+        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertEqual(p.phase, "recording")
+        self.assertIn("EXCLUDE_OBJECT NAME=PART_B", self.printer.gcode.commands)
+
+    def test_exclusion_error_still_blocks_resume(self):
+        self.printer.objects["exclude_object"] = ExcludeObject()
+        original = self.printer.gcode.run_script_from_command
+
+        def run(script):
+            if script.startswith("EXCLUDE_OBJECT NAME"):
+                raise ValueError("exclusion failed")
+            original(script)
+        self.printer.gcode.run_script_from_command = run
+        p = self.base.interrupted()
+        p.job["checkpoints"][-1]["excluded_objects"] = ["PART_B"]
+        p.cmd_PREPARE(Command())
+        with self.assertRaisesRegex(ValueError, "exclusion failed"):
+            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertEqual(p.phase, "blocked")
+
+    def test_xy_homing_z_hop_above_lift_is_accepted(self):
+        # safe_z_home z_hop larger than the lift: G28 X Y raises Z further.
+        p = self.base.interrupted()
+
+        def home_xy():
+            self.printer.toolhead.position = [0., 0., p.plan["lift"][2] + 5., 0.]
+        p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
+        p.cmd_PREPARE(Command())
+        self.assertEqual(p.phase, "prepared")
+        moves = [m[0][:3] for m in self.printer.toolhead.moves]
+        park = p.plan["park"]
+        # Travel at the hop height first, then lower only above the park point.
+        self.assertEqual(moves[-2], [park[0], park[1], park[2] + 5.])
+        self.assertEqual(moves[-1], park)
+
+    def refused_xy_homing(self, position, homed, message):
+        p = self.base.interrupted()
+
+        def home_xy():
+            if position:
+                self.printer.toolhead.position = list(position)
+            self.printer.toolhead.homed_axes = homed
+        p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
+        with self.assertRaisesRegex(ValueError, message):
+            p.cmd_PREPARE(Command())
+        self.assertEqual(p.phase, "blocked")
+
+    def test_xy_homing_that_lowers_z_is_refused(self):
+        self.refused_xy_homing([0., 0., 1., 0.], "xyz", "lowered Z")
+
+    def test_xy_homing_that_unhomes_z_is_refused(self):
+        self.refused_xy_homing(None, "xy", "cleared the Z position")
+
+    def test_kalico_limited_kinematics_are_supported(self):
+        for kinematics in ("limited_corexy", "limited_cartesian"):
+            self.printer.settings["printer"]["kinematics"] = kinematics
+            self.base.phoenix._compatible()
+        self.printer.settings["printer"]["kinematics"] = "limited_corexz"
+        with self.assertRaisesRegex(ValueError, "Cartesian and CoreXY"):
+            self.base.phoenix._compatible()
+
     def test_disabled_idle_timeout_stays_disabled(self):
         # Kalico accepts timeout: 0 to disable the idle timeout.
         idle = SimpleNamespace(idle_timeout=0.)

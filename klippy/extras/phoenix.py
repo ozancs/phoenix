@@ -868,7 +868,11 @@ class Phoenix:
                 self.job.setdefault("meshes", {})[snapshot["mesh_id"]] = mesh_record
                 if definitions and definitions != self.job.get("objects"):
                     # Stored once per job so recovery can list objects again.
-                    self.job["objects"] = json.loads(canonical(definitions).decode("ascii"))
+                    # Optional data: a bad definition must not stop recording.
+                    try:
+                        self.job["objects"] = json.loads(canonical(definitions).decode("ascii"))
+                    except Exception:
+                        logging.exception("Phoenix could not record object definitions")
                 if (not self.job["checkpoints"] or
                         snapshot["offset"] != self.job["checkpoints"][-1]["offset"]):
                     self.job["checkpoints"].append(snapshot)
@@ -1007,7 +1011,9 @@ class Phoenix:
 
     def _compatible(self):
         settings = self._settings()
-        if settings.get("printer", {}).get("kinematics") not in ("cartesian", "corexy"):
+        # Kalico's limited_* variants only cap per-axis acceleration.
+        if settings.get("printer", {}).get("kinematics") not in (
+                "cartesian", "corexy", "limited_cartesian", "limited_corexy"):
             raise ValueError("Phoenix supports Cartesian and CoreXY printers")
         unsupported = ("dual_carriage", "z_thermal_adjust", "bed_tilt",
                        "bed_mesh_offset", "extruder1")
@@ -1399,9 +1405,16 @@ class Phoenix:
             self.gcode.run_script_from_command("SET_KINEMATIC_POSITION X=%.9f Y=%.9f Z=%.9f" % tuple(xyz))
             self._move_machine(self.plan["lift"], self.z_speed)
             self.home_xy.run_gcode_from_command()
-            # Homing overrides must not change Z or disable motors.
-            if abs(self.toolhead.get_position()[2] - self.plan["lift"][2]) > 0.01:
-                raise ValueError("XY homing macro changed Z")
+            # Homing overrides must not lower Z, lose Z or disable motors. A
+            # safe_z_home z_hop may lift higher: travel there, then lower at park.
+            homed = self.toolhead.get_status(self.reactor.monotonic())["homed_axes"]
+            if "z" not in homed:
+                raise ValueError("XY homing macro cleared the Z position")
+            z = self.toolhead.get_position()[2]
+            if z < self.plan["lift"][2] - 0.01:
+                raise ValueError("XY homing macro lowered Z")
+            if z > self.plan["lift"][2] + 0.01:
+                self._move_machine(self.plan["park"][:2] + [z], self.travel_speed)
             self._move_machine(self.plan["park"], self.travel_speed)
             self.phase = "prepared"
             self._event("prepared")
@@ -1495,8 +1508,12 @@ class Phoenix:
         excluded = self.target.get("excluded_objects", [])
         if self.printer.lookup_object("exclude_object", None) is None:
             return
-        for definition in self._object_definitions():
-            self.gcode.run_script_from_command("EXCLUDE_OBJECT_DEFINE " + definition)
+        try:
+            # Optional: only the object list in interfaces depends on these.
+            for definition in self._object_definitions():
+                self.gcode.run_script_from_command("EXCLUDE_OBJECT_DEFINE " + definition)
+        except Exception:
+            logging.exception("Phoenix could not define objects again")
         for name in excluded:
             self.gcode.run_script_from_command("EXCLUDE_OBJECT NAME=%s" % name)
         exclude = self.printer.lookup_object("exclude_object")

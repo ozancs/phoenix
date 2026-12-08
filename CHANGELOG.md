@@ -4,9 +4,11 @@
 
 - An object excluded before the power loss is no longer partly printed after recovery. Klipper used to let its first five extrusion moves through after the restart.
 - Recovery defines the print's objects again, so Mainsail, Fluidd and Voyager can still exclude objects after resuming.
+- With `home_xy_gcode` and a `safe_z_home` Z hop higher than the recovery lift, recovery no longer stops with "XY homing macro changed Z". The head travels at the higher Z and lowers only above the park point. A homing macro that lowers Z or loses the Z position still stops recovery.
+- Kalico `limited_corexy` and `limited_cartesian` printers are supported.
 - A disabled idle timeout (Kalico `timeout: 0`) stays disabled during recovery.
 - Clearer "recovery off" messages.
-- Tested with simulated power cuts on real Klipper and Kalico in batch mode: Cartesian, CoreXY, Z endstop at max, probe homing, Z tilt, quad gantry level, adaptive meshes, chamber heater, firmware retraction, Mainsail pause macros, a pause followed by a power cut, a second power cut after recovery, and file names with spaces.
+- Tested with simulated power cuts on real Klipper and Kalico in batch mode: Cartesian, CoreXY, Z endstop at max, probe homing, Z tilt, quad gantry level, adaptive meshes, chamber heater, firmware retraction, Mainsail pause macros, XY homing during recovery, a cut in the middle of an object, a print near the Z limit, a pause followed by a power cut, a second power cut after recovery, and file names with spaces.
 
 ## 0.4.14 - 2026-11-25
 
