@@ -201,6 +201,43 @@ class BatchFindingTests(unittest.TestCase):
     def test_xy_homing_that_unhomes_z_is_refused(self):
         self.refused_xy_homing(None, "xy", "cleared the Z position")
 
+    def test_exclusion_made_without_a_new_checkpoint_is_restored(self):
+        # Excluded while paused (no checkpoint is taken while paused).
+        exclude = ExcludeObject()
+        self.printer.objects["exclude_object"] = exclude
+        p = self.printing()
+        self.printer.stats["state"] = "paused"
+        exclude.excluded_objects = ["PART_B"]
+        p._sample(100.)
+        p.writer.flush()
+        self.assertEqual(p.journal.load()["excluded_latest"], ["PART_B"])
+        self.assertEqual(p.job["checkpoints"][-1].get("excluded_objects", []), [])
+        self.recover(p)
+        self.assertIn("EXCLUDE_OBJECT NAME=PART_B", self.printer.gcode.commands)
+
+    def test_demo_xy_homing_with_higher_z_hop_continues(self):
+        self.printer.objects["extruder"] = SimpleNamespace(get_status=lambda t: {"target": 0.})
+        self.z_stepper()
+        p = self.base.phoenix
+        p.cmd_DEMO(Command())
+        p.cmd_DEMO_START(Command(BED_CLEAR=1, CONFIRM=1))
+        for item in ("position_ok", "path_clear"):
+            p.cmd_DEMO_CHECK(Command(ITEM=item, VALUE=1))
+        origin = list(self.printer.toolhead.position)
+        hop = {}
+
+        def on_command(line):
+            if line == "G28 X Y":
+                hop["z"] = self.printer.toolhead.position[2] + 4.
+                self.printer.toolhead.position = [0., 0., hop["z"], 0.]
+        self.printer.gcode.on_command = on_command
+        p.cmd_DEMO_RECOVER(Command(CONFIRM=1, HOME_MODE="XY"))
+        self.assertEqual(p.demo["phase"], "complete")
+        moves = [m[0][:3] for m in self.printer.toolhead.moves]
+        park = p._demo_plan()["park"]
+        self.assertIn([park[0], park[1], hop["z"]], moves)
+        self.assertEqual(self.printer.toolhead.position, origin)
+
     def test_kalico_limited_kinematics_are_supported(self):
         for kinematics in ("limited_corexy", "limited_cartesian"):
             self.printer.settings["printer"]["kinematics"] = kinematics

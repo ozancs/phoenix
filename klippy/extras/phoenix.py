@@ -843,6 +843,12 @@ class Phoenix:
                 self.phase, self.reason = "detected", "print_error"
                 self._event("interrupted")
                 return eventtime + self.interval
+            # Exclusions made while paused or inside an excluded object get no
+            # checkpoint; keep the newest list on the job so recovery has it.
+            excluded_now = list(self._status("exclude_object").get("excluded_objects") or [])
+            if excluded_now and excluded_now != self.job.get("excluded_latest"):
+                self.job["excluded_latest"] = excluded_now
+                self.writer.submit(self.job)
             if stats.get("state") == "paused":
                 # The pause macro parks the head away from the last checkpoint.
                 # A power loss now must start from the paused position.
@@ -1285,7 +1291,7 @@ class Phoenix:
         for name in self.target.get("heaters", {}):
             if not SAFE_NAME.fullmatch(name):
                 raise ValueError("Unsupported heater name: " + name)
-        excluded = self.target.get("excluded_objects", [])
+        excluded = self._recorded_exclusions()
         if excluded and self.printer.lookup_object("exclude_object", None) is None:
             raise ValueError("Recorded excluded objects need [exclude_object]")
         if any(not OBJECT_NAME.fullmatch(name) for name in excluded):
@@ -1537,10 +1543,18 @@ class Phoenix:
                 continue
         return result
 
+    def _recorded_exclusions(self):
+        # An excluded object stays excluded, also when an older point is chosen.
+        names = list(self.target.get("excluded_objects", []))
+        for name in self.job.get("excluded_latest") or []:
+            if name not in names:
+                names.append(name)
+        return names
+
     def _restore_objects(self):
         # _reset_file cleared exclude_object state. Define the objects again so
         # interfaces can still exclude them, then re-apply recorded exclusions.
-        excluded = self.target.get("excluded_objects", [])
+        excluded = self._recorded_exclusions()
         if self.printer.lookup_object("exclude_object", None) is None:
             return
         try:
