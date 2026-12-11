@@ -21,6 +21,16 @@ SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
 SELECTION_TOLERANCE = 0.001
+PREPARE_TEXT = {
+    "g28": "Prepare recovery lifts Z, homes X and Y (G28 X Y), then parks. Z is not homed; it keeps the saved height.",
+    "macro": "Prepare recovery lifts Z, runs home_xy_gcode, then parks. Z is not homed; it keeps the saved height.",
+    "off": "Prepare recovery lifts Z and parks. X and Y are not homed (home_xy: False); they must not have moved.",
+    "needs_choice": "Choose how X and Y are homed: your homing_override may also home Z, which Phoenix cannot check.",
+}
+HOME_XY_CHOICE = ("This printer homes through homing_override or a G28 macro, so Phoenix cannot tell whether "
+                  "G28 X Y also homes or probes Z. If it homes only the axes it is asked for, run "
+                  "PHOENIX_HOME_XY MODE=G28 CONFIRM=1. To keep the assumed X/Y position without homing, run "
+                  "PHOENIX_HOME_XY MODE=OFF CONFIRM=1. No restart needed.")
 LEGACY_CONFIG_CHANGED = ("Printer configuration changed since the saved print. This record is from "
                          "Phoenix 0.4.15 or older and cannot show what changed. If steppers, kinematics "
                          "and travel limits are unchanged, continue with PHOENIX_PREPARE ACCEPT_CONFIG=1.")
@@ -58,7 +68,12 @@ class Phoenix:
         self.notice = None
         self.mesh_cache = None
         macro = self.printer.load_object(config, "gcode_macro")
-        self.home_xy = macro.load_template(config, "home_xy_gcode", "")
+        # Recovery homes X and Y by default: a head moved or a skipped step while
+        # the power was off would otherwise resume the print shifted.
+        self.home_xy_enabled = config.getboolean("home_xy", True)
+        self.home_xy_custom = bool(config.get("home_xy_gcode", "").strip())
+        self.home_xy = macro.load_template(config, "home_xy_gcode",
+                                           "G28 X Y" if self.home_xy_enabled else "")
         self.directory = config.get("state_path", "~/printer_data/phoenix")
         self.vsd = self.printer.load_object(config, "virtual_sdcard")
         self.move = self.printer.load_object(config, "gcode_move")
@@ -81,6 +96,8 @@ class Phoenix:
         self.session_id = uuid.uuid4().hex
         self.validation_issue = None
         self.ready = False
+        self.home_xy_cache = None
+        self.home_xy_choice = None  # owner's choice for homing_override printers, kept in the setup profile
         self.config_accepted = False
         self.prepared_config = None
         self.review_cache = None
@@ -89,10 +106,11 @@ class Phoenix:
         self.journal = self.writer = None
         for name in ("START", "END", "STATUS", "SELECT", "CHECK", "PREPARE",
                      "RESUME", "DISCARD", "PROMPT", "LAYER", "SETUP",
-                     "SETUP_PROFILE", "SETUP_SLICER", "DEMO", "ANALYZE", "HEAT", "PRIME"):
+                     "SETUP_PROFILE", "SETUP_SLICER", "DEMO", "ANALYZE", "HEAT", "PRIME", "HOME_XY"):
             self.gcode.register_command("PHOENIX_" + name, self._print_safe_command(name, getattr(self, "cmd_" + name)),
                                         desc={"SETUP": "Set up Phoenix or change the park point",
                                               "HEAT": "Heat bed and nozzle to the saved print temperatures",
+                                              "HOME_XY": "Choose how recovery homes X and Y on printers with homing_override",
                                               "PRIME": "Extrude (or retract) at the recovery park point",
                                               "STATUS": "Show Phoenix recording and recovery status",
                                               "ANALYZE": "Explain recovery evidence and uncertainty without moving",
@@ -284,6 +302,8 @@ class Phoenix:
             profile = envelope["profile"]
             if digest(profile) != envelope["sha256"] or profile["schema"] not in (1, 2, 3):
                 raise ValueError("Setup profile is corrupt; review the park point again")
+            if profile.get("home_xy") in ("g28", "off"):
+                self.home_xy_choice = profile["home_xy"]
             self._validate_park(profile["park"], profile["clearance"])
             self.park, self.clearance = profile["park"], profile["clearance"]
             # Old schemas contain only a broad, irreversible hash. Adopt their
@@ -315,6 +335,8 @@ class Phoenix:
         profile = {"schema": 3, "config_hash": self._park_config_hash(), "park": self.park,
                    "clearance": self.clearance, "reviewed": self.profile_ready,
                    "slicer_confirmed": self.slicer_confirmed}
+        if self.home_xy_choice:
+            profile["home_xy"] = self.home_xy_choice
         atomic_write(self._profile_path(), canonical({"profile": profile, "sha256": digest(profile)}))
 
     def _setup_status(self, eventtime=None):
@@ -474,6 +496,46 @@ class Phoenix:
         self.revision += 1
         for line in ("begin Phoenix demo - no real print", "text " + message, "show"):
             self.gcode.respond_raw("// action:prompt_" + line)
+
+    def _home_xy_mode(self):
+        """g28, macro (home_xy_gcode), off, or needs_choice. Fixed until restart."""
+        if self.home_xy_cache is None:
+            self.home_xy_cache = self._find_home_xy_mode()
+        return self.home_xy_cache
+
+    def _find_home_xy_mode(self):
+        if self.home_xy_custom:
+            return "macro"
+        if not self.home_xy_enabled:
+            return "off"
+        # A homing_override or G28 macro is unknown code: it may home or probe Z
+        # into the part. The owner confirms it homes only the axes asked for.
+        if any(name in self._settings() for name in ("homing_override", "gcode_macro g28")):
+            return self.home_xy_choice or "needs_choice"
+        return "g28"
+
+    def cmd_HOME_XY(self, gcmd):
+        """Saved in the setup profile: no config edit and no restart. Never moves."""
+        self._require(gcmd, ("idle", "detected"))
+        if self.busy:
+            raise gcmd.error("Phoenix is busy")
+        mode = gcmd.get("MODE", "").lower()
+        if mode not in ("g28", "off") or gcmd.get_int("CONFIRM", 0) != 1:
+            raise gcmd.error("Use PHOENIX_HOME_XY MODE=G28 CONFIRM=1 (your G28 X Y homes only X and Y) "
+                             "or PHOENIX_HOME_XY MODE=OFF CONFIRM=1 (keep the assumed X/Y position)")
+        old = self.home_xy_choice
+        self.home_xy_choice = mode
+        try:
+            self._persist_setup_profile()
+        except OSError as exc:
+            self.home_xy_choice = old
+            raise gcmd.error(str(exc))
+        self.home_xy_cache = None
+        self._event("setup_changed")
+        gcmd.respond_info("Phoenix: recovery %s." % ("homes X and Y with G28 X Y" if mode == "g28"
+                                                     else "keeps the assumed X/Y position"))
+        if gcmd.get_int("REFRESH", 0):
+            self.cmd_PROMPT(gcmd)
 
     def _demo_home_available(self):
         # Do not bypass machine-specific homing routines, or execute unknown
@@ -1176,6 +1238,7 @@ class Phoenix:
                 "revision": self.revision, "busy": self.busy,
                 "recovery_available": self.phase == "detected" and bool(points),
                 "config_review_needed": self._config_review_needed(),
+                "home_xy": self._home_xy_mode(),
                 "job_id": self.job.get("id") if self.job else None,
                 "filename": self.job.get("file", {}).get("relative_path") if self.job else None,
                 "file_size": self.job.get("file", {}).get("size") if self.job else None,
@@ -1476,6 +1539,9 @@ class Phoenix:
             raise gcmd.error("Complete every Phoenix checklist item first")
         if gcmd.get_int("ACCEPT_CONFIG", 0):
             self.config_accepted = True
+        home_mode = self._home_xy_mode()
+        if home_mode == "needs_choice":
+            raise gcmd.error(self._message(HOME_XY_CHOICE))
         self.busy = True
         motion_fenced = False
         try:
@@ -1495,18 +1561,22 @@ class Phoenix:
             xyz = self.plan["assumed"]
             self.gcode.run_script_from_command("SET_KINEMATIC_POSITION X=%.9f Y=%.9f Z=%.9f" % tuple(xyz))
             self._move_machine(self.plan["lift"], self.z_speed)
-            before = self._z_frame()
-            self.home_xy.run_gcode_from_command()
-            # A safe_z_home z_hop may lift higher: travel there, lower at park.
-            z = self._checked_xy_homing_z(before, self.plan["lift"][2])
-            if z > self.plan["lift"][2] + 0.01:
-                self._move_machine(list(self.plan["park"][:2]) + [z], self.travel_speed)
+            if home_mode != "off":
+                before = self._z_frame()
+                self.home_xy.run_gcode_from_command()
+                # A safe_z_home z_hop may lift higher: travel there, lower at park.
+                z = self._checked_xy_homing_z(before, self.plan["lift"][2])
+                # Homing macros may clear the mesh (BED_MESH_CLEAR); RESUME needs it back.
+                if not self._mesh_matches():
+                    self._restore_mesh()
+                if z > self.plan["lift"][2] + 0.01:
+                    self._move_machine(list(self.plan["park"][:2]) + [z], self.travel_speed)
             self._move_machine(self.plan["park"], self.travel_speed)
             self.phase = "prepared"
             self._event("prepared")
             gcmd.respond_info("Phoenix parked. Heat with PHOENIX_HEAT, prime with PHOENIX_PRIME LENGTH=10, "
                               "clean the nozzle without moving axes, then PHOENIX_RESUME CLEANED=1 PATH_CLEAR=1. "
-                              "No Z homing.")
+                              "Z was not homed.")
             if self.plan.get("clearance_reduced"):
                 gcmd.respond_info("Phoenix: Z clearance reduced to %.1f mm by the Z travel limit."
                                   % self.plan["clearance"])
@@ -1788,7 +1858,8 @@ class Phoenix:
                                                          point.get("bed_target") or 0.)))
             if self.job.get("paused_position"):
                 send("text The print was paused when it stopped; Phoenix starts from the paused head position.")
-            send("text No Z homing. Saved positions are estimates; Z-hop and queued moves may differ.")
+            send("text " + PREPARE_TEXT[self._home_xy_mode()])
+            send("text Saved positions are estimates; Z-hop and queued moves may differ.")
             analysis = self._analysis()
             send("text Recovery confidence: " + analysis["confidence"]["class"] + ". Physical position error is unknown; no automatic resume.")
             if analysis["validation_error"]:
@@ -1812,6 +1883,9 @@ class Phoenix:
                                                "success" if self.checks[key] else "secondary"))
             send("button Heat bed and nozzle to saved temperatures|PHOENIX_HEAT REFRESH=1|secondary")
             send(discard)
+            if self._home_xy_mode() == "needs_choice":
+                send("button G28 X Y homes only X and Y|PHOENIX_HOME_XY MODE=G28 CONFIRM=1 REFRESH=1|primary")
+                send("button Do not home X and Y|PHOENIX_HOME_XY MODE=OFF CONFIRM=1 REFRESH=1|secondary")
             if self._config_review_needed():
                 send("footer_button Config reviewed, prepare recovery|PHOENIX_PREPARE ACCEPT_CONFIG=1 REFRESH=1|primary")
             else:

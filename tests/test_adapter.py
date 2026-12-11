@@ -209,7 +209,7 @@ class Printer:
             "configfile": SimpleNamespace(get_status=lambda t: {"settings": self.settings}),
             "print_stats": SimpleNamespace(get_status=lambda t: self.stats),
             "extruder": SimpleNamespace(get_status=lambda t: {"target": 210.}),
-            "gcode_macro": SimpleNamespace(load_template=lambda *a: SimpleNamespace(run_gcode_from_command=lambda: None)),
+            "gcode_macro": SimpleNamespace(load_template=self.load_template),
         }
 
     def get_reactor(self):
@@ -217,6 +217,13 @@ class Printer:
 
     def lookup_object(self, name, default=None):
         return self.objects.get(name, default)
+
+    def load_template(self, config, name, default=""):
+        def run():
+            text = config.get(name) or default
+            if text:
+                self.gcode.run_script_from_command(text)
+        return SimpleNamespace(run_gcode_from_command=run)
 
     def load_object(self, config, name):
         return self.objects[name]
@@ -347,7 +354,8 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(self.printer.sd.active)
         self.assertEqual(self.printer.move.restored, snapshot()["gcode_state"])
         self.assertFalse(p.journal.fence.exists())
-        self.assertFalse(any(line.startswith("G28") for line in self.printer.gcode.commands))
+        # Only X and Y are homed; Z never.
+        self.assertEqual([c for c in self.printer.gcode.commands if c.startswith("G28")], ["G28 X Y"])
         self.assertEqual(len(p.job["checkpoints"]), 1)
 
     def test_recovery_restart_is_blocked_after_motion(self):
@@ -425,6 +433,58 @@ class AdapterTests(unittest.TestCase):
         self.printer.settings["stepper_x"] = {"position_endstop": 5.}
         self.assertEqual(p._motion_config_changes(), ["stepper_x"])
         self.assertFalse(p.get_status(0)["config_review_needed"])
+
+    def test_prepare_homes_xy_by_default_after_lift(self):
+        p = self.interrupted()
+        p.cmd_PREPARE(Command())
+        commands = self.printer.gcode.commands
+        self.assertIn("G28 X Y", commands)
+        self.assertLess(commands.index(next(c for c in commands if c.startswith("SET_KINEMATIC_POSITION"))),
+                        commands.index("G28 X Y"))
+        self.assertEqual(p.get_status(0)["home_xy"], "g28")
+
+    def test_homing_override_needs_a_choice_before_motion(self):
+        self.printer.settings["homing_override"] = {"gcode": "G28"}
+        p = self.interrupted()
+        p.home_xy_cache = None
+        with self.assertRaisesRegex(Exception, "PHOENIX_HOME_XY MODE=G28 CONFIRM=1"):
+            p.cmd_PREPARE(Command())
+        self.assertEqual(self.printer.toolhead.moves, [])
+        self.assertEqual(p.phase, "detected")
+        self.assertFalse(any(c.startswith("SET_KINEMATIC_POSITION") for c in self.printer.gcode.commands))
+        # One choice, kept in the setup profile: no config edit, no restart, no motion.
+        with self.assertRaises(Exception):
+            p.cmd_HOME_XY(Command(MODE="G28"))
+        p.cmd_HOME_XY(Command(MODE="G28", CONFIRM=1))
+        self.assertEqual(self.printer.toolhead.moves, [])
+        self.assertEqual(p.get_status(0)["home_xy"], "g28")
+        boot = Phoenix(self.config)
+        boot._ready()
+        self.assertEqual(boot.get_status(0)["home_xy"], "g28")
+        p.cmd_PREPARE(Command())
+        self.assertIn("G28 X Y", self.printer.gcode.commands)
+        self.assertEqual(p.phase, "prepared")
+
+    def test_home_xy_choice_from_config(self):
+        self.printer.settings["homing_override"] = {"gcode": "G28"}
+        self.config.values["home_xy_gcode"] = "G28 X Y"
+        boot = Phoenix(self.config)
+        boot._ready()
+        self.assertEqual(boot.get_status(0)["home_xy"], "macro")
+        self.config.values.pop("home_xy_gcode")
+        self.config.values["home_xy"] = False
+        boot = Phoenix(self.config)
+        boot._ready()
+        self.assertEqual(boot.get_status(0)["home_xy"], "off")
+
+    def test_mesh_cleared_by_homing_is_restored(self):
+        p = self.interrupted()
+        calls = []
+        # BED_MESH_CLEAR in a homing macro: the mesh restored before motion is gone again.
+        p._mesh_matches = lambda: len(calls) >= 2
+        p._restore_mesh = lambda: calls.append(1)
+        p.cmd_PREPARE(Command())
+        self.assertEqual(len(calls), 2)
 
     def test_config_change_after_prepare_refuses_resume(self):
         p = self.current_record()

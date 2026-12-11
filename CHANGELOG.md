@@ -3,6 +3,9 @@
 ## 0.4.16 - 2026-12-11
 
 - Changing the printer configuration after a power loss no longer blocks recovery. Macros, heaters, fans, sensors, pressure advance and other modules may change. Recovery stops only when kinematics or stepper geometry (rotation distance, microsteps, gear ratio, step/dir pins, travel limits) changed, and the message names the changed section.
+- Recovery homes X and Y after the lift and before parking (G28 X Y). A head moved by hand or a motor that skipped steps while the power was off no longer makes the print continue shifted. Z is still never homed. Printers with `homing_override` or a G28 macro answer once in the recovery pop-up (or `PHOENIX_HOME_XY MODE=G28|OFF CONFIRM=1`): G28 X Y homes only X and Y, or do not home X and Y. The answer is saved with the park point; no config edit or restart. `home_xy_gcode` and `home_xy: False` in `[phoenix]` still work. A bed mesh cleared by the homing macro is restored.
+- A Klipper restart could shut the printer down with "'Phoenix' object has no attribute 'configfile'" when Moonraker asked for the status before Klipper was ready.
+- Status: `home_xy` (g28, macro, off, needs_choice), `config_review_needed`, and phase `starting` before Klipper is ready.
 - Records saved by 0.4.15 or older cannot show what changed. For them the recovery prompt offers "Config reviewed, prepare recovery" (`PHOENIX_PREPARE ACCEPT_CONFIG=1`).
 
 ## 0.4.15 - 2026-12-09
