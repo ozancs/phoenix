@@ -188,6 +188,23 @@ def run_disk_task(reactor, task):
     return result
 
 
+MOTION_KEYS = ("rotation_distance", "microsteps", "full_steps_per_rotation", "gear_ratio",
+               "step_pin", "dir_pin", "position_min", "position_max")
+
+
+def motion_settings(settings):
+    """Config that changes what a recorded machine position means.
+
+    Macros, heaters, fans, sensors and other modules may change between the
+    power loss and recovery; kinematics and stepper geometry must not.
+    """
+    result = {"kinematics": (settings.get("printer") or {}).get("kinematics")}
+    for section, values in settings.items():
+        if section.startswith("stepper_") and isinstance(values, dict):
+            result[section] = {key: values[key] for key in MOTION_KEYS if key in values}
+    return json.loads(canonical(result).decode("ascii"))
+
+
 def initialize_recording(writer, journal, path, root, metadata, settings, replace, timings):
     """Disk transaction on a worker, with the sampling producer stopped.
 
@@ -204,6 +221,7 @@ def initialize_recording(writer, journal, path, root, metadata, settings, replac
     job = dict(metadata)
     job["file"] = measure("file_hash", lambda: file_identity(path, root))
     job["config_hash"] = measure("config_hash", lambda: digest(settings))
+    job["motion_config"] = motion_settings(settings)
     measure("writer_drain", writer.flush)
     if replace:
         measure("old_recovery_close", lambda: journal.terminal("replaced"))

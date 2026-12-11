@@ -14,13 +14,16 @@ import uuid
 
 from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, digest,
                            demo_plan, recovery_plan, verify_file, capture_motion_evidence,
-                           assess_evidence, run_disk_task, initialize_recording)
+                           assess_evidence, run_disk_task, initialize_recording, motion_settings)
 
-VERSION = "0.4.15"
+VERSION = "0.4.16"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
 SELECTION_TOLERANCE = 0.001
+LEGACY_CONFIG_CHANGED = ("Printer configuration changed since the saved print. This record is from "
+                         "Phoenix 0.4.15 or older and cannot show what changed. If steppers, kinematics "
+                         "and travel limits are unchanged, continue with PHOENIX_PREPARE ACCEPT_CONFIG=1.")
 CHECKS = ("bed_attached", "axes_unmoved", "plate_unmoved", "nozzle_free",
           "path_clear", "uncertainty_accepted")
 CHECK_TEXT = {
@@ -77,6 +80,8 @@ class Phoenix:
         self.demo = {"phase": "off"}
         self.session_id = uuid.uuid4().hex
         self.validation_issue = None
+        self.config_accepted = False
+        self.prepared_config = None
         self.startup_timing = None
         self.shutdown_seen = False
         self.journal = self.writer = None
@@ -922,6 +927,7 @@ class Phoenix:
         run_disk_task(self.reactor, close_record)
         self.phase, self.job = "idle", None
         self.validation_issue = None
+        self.config_accepted, self.prepared_config = False, None
         self._event(phase)
 
     def _require(self, gcmd, phases):
@@ -1274,8 +1280,12 @@ class Phoenix:
             raise ValueError("Recovery evidence is unsafe. Inspect PHOENIX_ANALYZE before continuing.")
         if self.vsd.is_active() or self._status("print_stats").get("state") == "paused":
             raise ValueError("Another print is active or paused")
-        if self._config_hash() != self.job["config_hash"]:
-            raise ValueError("Printer configuration changed since the saved print")
+        changes = self._motion_config_changes()
+        if changes is None and not self.config_accepted:
+            raise ValueError(LEGACY_CONFIG_CHANGED)
+        if changes:
+            raise ValueError("Motion settings changed since the saved print (%s). "
+                             "Restore them to recover this print." % ", ".join(changes))
         points = self.job["checkpoints"]
         if not self._selectable(points[-1], points[-1-self.selected]):
             raise ValueError("Selected point is on a lower layer; choose a point on the current layer")
@@ -1304,6 +1314,17 @@ class Phoenix:
         self.plan = recovery_plan(latest, self.target, self.clearance, self.park,
                                   (status["axis_minimum"], status["axis_maximum"]), max_z=max_z)
         self.plan["position_source"] = dict(self.position_source)
+
+    def _motion_config_changes(self):
+        """[] when nothing that moves the machine changed; None for old records."""
+        settings = self._settings()
+        if digest(settings) == self.job["config_hash"]:
+            return []
+        saved = self.job.get("motion_config")
+        if saved is None:
+            return None
+        now = motion_settings(settings)
+        return sorted(key for key in set(saved) | set(now) if saved.get(key) != now.get(key))
 
     def _assumed_position(self):
         # Same source PREPARE will use, so interfaces show the real starting point.
@@ -1432,6 +1453,8 @@ class Phoenix:
             raise gcmd.error("Open PHOENIX_SETUP to review/save the park profile (profile_ready is false)")
         if not all(self.checks.values()):
             raise gcmd.error("Complete every Phoenix checklist item first")
+        if gcmd.get_int("ACCEPT_CONFIG", 0):
+            self.config_accepted = True
         self.busy = True
         motion_fenced = False
         try:
@@ -1443,6 +1466,7 @@ class Phoenix:
                 self.validation_issue = str(exc)
                 raise
             self._extend_idle_timeout()
+            self.prepared_config = self._config_hash()
             self.journal.fence_motion()
             motion_fenced = True
             self.phase = "preparing"
@@ -1582,7 +1606,7 @@ class Phoenix:
             verify_file(self.job["file"], self.vsd.sdcard_dirname, self.target["offset"])
             if self.vsd.is_active():
                 raise ValueError("Another print is active")
-            if self._config_hash() != self.job["config_hash"]:
+            if self.prepared_config is not None and self._config_hash() != self.prepared_config:
                 raise ValueError("Configuration changed during preparation")
             if not self._mesh_matches():
                 raise ValueError("Mesh changed during preparation")
@@ -1767,7 +1791,10 @@ class Phoenix:
                                                "success" if self.checks[key] else "secondary"))
             send("button Heat bed and nozzle to saved temperatures|PHOENIX_HEAT REFRESH=1|secondary")
             send(discard)
-            send("footer_button Prepare recovery|PHOENIX_PREPARE REFRESH=1|primary")
+            if analysis["validation_error"] == LEGACY_CONFIG_CHANGED:
+                send("footer_button Config reviewed, prepare recovery|PHOENIX_PREPARE ACCEPT_CONFIG=1 REFRESH=1|primary")
+            else:
+                send("footer_button Prepare recovery|PHOENIX_PREPARE REFRESH=1|primary")
         elif self.phase == "prepared":
             point = self._heat_point()
             extruder, bed = self._status("extruder"), self._status("heater_bed")

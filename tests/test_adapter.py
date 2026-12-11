@@ -365,6 +365,57 @@ class AdapterTests(unittest.TestCase):
             p.cmd_PREPARE(Command())
         self.assertEqual(self.printer.toolhead.moves, [])
 
+    def current_record(self):
+        from klippy.extras.phoenix_core import motion_settings
+        p = self.interrupted()
+        p.job["motion_config"] = motion_settings(p._settings())
+        p.journal.save(p.job)
+        return p
+
+    def test_unrelated_config_change_still_recovers(self):
+        p = self.current_record()
+        self.printer.settings.update({"extruder": {"pid_kp": 23, "rotation_distance": 22.6},
+                                      "gcode_macro PRINT_START": {"gcode": "G28"},
+                                      "fan": {"pin": "PA8"}})
+        self.printer.settings["printer"]["max_accel"] = 5000
+        p.cmd_PREPARE(Command())
+        self.assertEqual(p.phase, "prepared")
+        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertTrue(self.printer.sd.active)
+
+    def test_motion_config_change_names_the_section(self):
+        p = self.current_record()
+        self.printer.settings["stepper_z"] = {"rotation_distance": 8.}
+        with self.assertRaisesRegex(ValueError, r"Motion settings changed.*stepper_z"):
+            p.cmd_PREPARE(Command(ACCEPT_CONFIG=1))
+        self.assertEqual(self.printer.toolhead.moves, [])
+        self.printer.settings["printer"]["kinematics"] = "cartesian"
+        with self.assertRaisesRegex(ValueError, "kinematics"):
+            p.cmd_PREPARE(Command())
+
+    def test_legacy_record_can_accept_changed_config(self):
+        p = self.interrupted()
+        self.printer.settings["gcode_macro PRINT_START"] = {"gcode": "G28"}
+        with self.assertRaisesRegex(ValueError, "ACCEPT_CONFIG=1"):
+            p.cmd_PREPARE(Command())
+        self.assertEqual(self.printer.toolhead.moves, [])
+        prompt = []
+        self.printer.gcode.respond_raw = prompt.append
+        p.cmd_PROMPT(Command())
+        self.assertTrue(any("ACCEPT_CONFIG=1" in line for line in prompt))
+        p.cmd_PREPARE(Command(ACCEPT_CONFIG=1))
+        self.assertEqual(p.phase, "prepared")
+        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertTrue(self.printer.sd.active)
+
+    def test_config_change_after_prepare_refuses_resume(self):
+        p = self.current_record()
+        p.cmd_PREPARE(Command())
+        self.printer.settings["gcode_macro PRINT_START"] = {"gcode": "G28"}
+        with self.assertRaisesRegex(ValueError, "during preparation"):
+            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertEqual(p.phase, "prepared")
+
     def test_jog_after_prepare_refuses_resume_but_keeps_recovery(self):
         p = self.interrupted()
         p.cmd_PREPARE(Command())

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.16 - 2026-12-11
+
+- Changing the printer configuration after a power loss no longer blocks recovery. Macros, heaters, fans, sensors, pressure advance and other modules may change. Recovery stops only when kinematics or stepper geometry (rotation distance, microsteps, gear ratio, step/dir pins, travel limits) changed, and the message names the changed section.
+- Records saved by 0.4.15 or older cannot show what changed. For them the recovery prompt offers "Config reviewed, prepare recovery" (`PHOENIX_PREPARE ACCEPT_CONFIG=1`).
+
 ## 0.4.15 - 2026-12-09
 
 - An object excluded before the power loss is no longer partly printed after recovery. Klipper used to let its first five extrusion moves through after the restart. Objects excluded while paused, or after the last recovery point, are also excluded again.
