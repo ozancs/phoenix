@@ -80,6 +80,7 @@ class Phoenix:
         self.demo = {"phase": "off"}
         self.session_id = uuid.uuid4().hex
         self.validation_issue = None
+        self.ready = False
         self.config_accepted = False
         self.prepared_config = None
         self.review_cache = None
@@ -138,6 +139,7 @@ class Phoenix:
     def _ready(self):
         self.toolhead = self.printer.lookup_object("toolhead")
         self.configfile = self.printer.lookup_object("configfile")
+        self.ready = True
         self._install_runtime_guards()
         self._load_setup_profile()
         try:
@@ -1146,6 +1148,11 @@ class Phoenix:
             self._disable_recording("Invalid PHOENIX_LAYER: " + str(exc))
 
     def get_status(self, eventtime):
+        # Moonraker may query objects while Klipper still connects to its MCUs.
+        # An exception here shuts the printer down, so answer before klippy:ready.
+        if not self.ready:
+            return {"api_version": 1, "version": VERSION, "phase": "starting", "busy": True,
+                    "recovery_available": False, "error": None}
         points = self.job.get("checkpoints", []) if self.job else []
         summary = [{"id": p["id"], "index": index, "saved_at": p["saved_at"],
                     "offset": p["offset"], "machine_position": p["machine_position"][:3],

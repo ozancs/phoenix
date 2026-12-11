@@ -267,6 +267,13 @@ class AdapterTests(unittest.TestCase):
         self.printer.toolhead.homed_axes = ""  # Klipper restarted: nothing homed.
         return p
 
+    def test_status_before_ready_does_not_raise(self):
+        boot = Phoenix(self.config)
+        status = boot.get_status(0)
+        self.assertEqual(status["phase"], "starting")
+        boot._ready()
+        self.assertNotEqual(boot.get_status(0)["phase"], "starting")
+
     def test_boot_detection_never_moves_or_heats(self):
         self.interrupted()
         before = len(self.printer.gcode.commands)
