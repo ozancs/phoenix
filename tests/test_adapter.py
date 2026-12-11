@@ -396,17 +396,28 @@ class AdapterTests(unittest.TestCase):
     def test_legacy_record_can_accept_changed_config(self):
         p = self.interrupted()
         self.printer.settings["gcode_macro PRINT_START"] = {"gcode": "G28"}
-        with self.assertRaisesRegex(ValueError, "ACCEPT_CONFIG=1"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
+        p.validation_issue = None  # fresh boot: no failed PREPARE yet
+        self.assertTrue(p.get_status(0)["config_review_needed"])
         prompt = []
         self.printer.gcode.respond_raw = prompt.append
         p.cmd_PROMPT(Command())
         self.assertTrue(any("ACCEPT_CONFIG=1" in line for line in prompt))
+        with self.assertRaisesRegex(ValueError, "ACCEPT_CONFIG=1"):
+            p.cmd_PREPARE(Command())
+        self.assertEqual(self.printer.toolhead.moves, [])
         p.cmd_PREPARE(Command(ACCEPT_CONFIG=1))
         self.assertEqual(p.phase, "prepared")
+        self.assertFalse(p.get_status(0)["config_review_needed"])
         p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
         self.assertTrue(self.printer.sd.active)
+
+    def test_xy_homing_origin_change_blocks_but_z_endstop_does_not(self):
+        p = self.current_record()
+        self.printer.settings["stepper_z"] = {"position_endstop": 0.4}
+        self.assertEqual(p._motion_config_changes(), [])
+        self.printer.settings["stepper_x"] = {"position_endstop": 5.}
+        self.assertEqual(p._motion_config_changes(), ["stepper_x"])
+        self.assertFalse(p.get_status(0)["config_review_needed"])
 
     def test_config_change_after_prepare_refuses_resume(self):
         p = self.current_record()

@@ -37,8 +37,14 @@ export function canResume(status, cleaned, pathClear) {
     && cleaned === true && pathClear === true;
 }
 
-export function prepareCommand(status) {
+// config_review_needed: an old record cannot show which settings changed. The
+// user must confirm that steppers, kinematics and travel limits are unchanged.
+export function prepareCommand(status, { configReviewed = false } = {}) {
   if (!canPrepare(status)) throw new Error('Recovery preparation is not ready');
+  if (status.config_review_needed === true) {
+    if (configReviewed !== true) throw new Error('Confirm the changed printer configuration first');
+    return 'PHOENIX_PREPARE ACCEPT_CONFIG=1';
+  }
   return 'PHOENIX_PREPARE';
 }
 

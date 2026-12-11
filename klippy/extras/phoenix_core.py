@@ -190,6 +190,9 @@ def run_disk_task(reactor, task):
 
 MOTION_KEYS = ("rotation_distance", "microsteps", "full_steps_per_rotation", "gear_ratio",
                "step_pin", "dir_pin", "position_min", "position_max")
+# Recovery homes X and Y again, so their homing origin must match too. Z is
+# never homed during recovery, and Z_OFFSET_APPLY_ENDSTOP rewrites its endstop.
+XY_HOME_KEYS = ("position_endstop", "homing_positive_dir", "endstop_pin")
 
 
 def motion_settings(settings):
@@ -201,7 +204,10 @@ def motion_settings(settings):
     result = {"kinematics": (settings.get("printer") or {}).get("kinematics")}
     for section, values in settings.items():
         if section.startswith("stepper_") and isinstance(values, dict):
-            result[section] = {key: values[key] for key in MOTION_KEYS if key in values}
+            keys = MOTION_KEYS + (XY_HOME_KEYS if section[8:9] in ("x", "y") else ())
+            kept = {key: values[key] for key in keys if key in values}
+            if kept:
+                result[section] = kept
     return json.loads(canonical(result).decode("ascii"))
 
 

@@ -22,6 +22,9 @@ test('all checklist conditions and reviewed profile required', () => {
   for (const key of CHECKS) assert.equal(canPrepare({ ...status, checks: { ...status.checks, [key]: false } }), false);
   assert.equal(canPrepare({ ...status, busy: true }), false);
   assert.equal(canPrepare({ ...status, profile_ready: false }), false);
+  const review = { ...status, config_review_needed: true };
+  assert.throws(() => prepareCommand(review));
+  assert.equal(prepareCommand(review, { configReviewed: true }), 'PHOENIX_PREPARE ACCEPT_CONFIG=1');
 });
 test('resume is a separate explicit action', () => {
   assert.throws(() => resumeCommand({ api_version: 1, phase: 'prepared' }, false, true));

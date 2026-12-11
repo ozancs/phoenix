@@ -82,6 +82,7 @@ class Phoenix:
         self.validation_issue = None
         self.config_accepted = False
         self.prepared_config = None
+        self.review_cache = None
         self.startup_timing = None
         self.shutdown_seen = False
         self.journal = self.writer = None
@@ -1167,6 +1168,7 @@ class Phoenix:
         return {"api_version": 1, "version": VERSION, "phase": self.phase,
                 "revision": self.revision, "busy": self.busy,
                 "recovery_available": self.phase == "detected" and bool(points),
+                "config_review_needed": self._config_review_needed(),
                 "job_id": self.job.get("id") if self.job else None,
                 "filename": self.job.get("file", {}).get("relative_path") if self.job else None,
                 "file_size": self.job.get("file", {}).get("size") if self.job else None,
@@ -1314,6 +1316,18 @@ class Phoenix:
         self.plan = recovery_plan(latest, self.target, self.clearance, self.park,
                                   (status["axis_minimum"], status["axis_maximum"]), max_z=max_z)
         self.plan["position_source"] = dict(self.position_source)
+
+    def _config_review_needed(self):
+        if not self.job or self.config_accepted or self.phase != "detected":
+            return False
+        # Config settings are fixed until Klipper restarts: compute once per job.
+        if self.review_cache is None or self.review_cache[0] != self.job.get("id"):
+            try:
+                needed = self._motion_config_changes() is None
+            except Exception:
+                needed = False
+            self.review_cache = (self.job.get("id"), needed)
+        return self.review_cache[1]
 
     def _motion_config_changes(self):
         """[] when nothing that moves the machine changed; None for old records."""
@@ -1791,7 +1805,7 @@ class Phoenix:
                                                "success" if self.checks[key] else "secondary"))
             send("button Heat bed and nozzle to saved temperatures|PHOENIX_HEAT REFRESH=1|secondary")
             send(discard)
-            if analysis["validation_error"] == LEGACY_CONFIG_CHANGED:
+            if self._config_review_needed():
                 send("footer_button Config reviewed, prepare recovery|PHOENIX_PREPARE ACCEPT_CONFIG=1 REFRESH=1|primary")
             else:
                 send("footer_button Prepare recovery|PHOENIX_PREPARE REFRESH=1|primary")
