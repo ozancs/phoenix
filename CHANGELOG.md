@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.18 - 2026-12-22
+
+- Fix Lift and Park silently skipping XY homing when an older config contains an empty `home_xy_gcode` option. The saved G28 choice now runs `G28 X Y` after lifting. Explicit Off and custom routines are preserved.
+
 ## 0.4.17 - 2026-12-22
 
 - Independent manual stepper moves keep recovery recording. Extra toolhead axes still disable recovery.

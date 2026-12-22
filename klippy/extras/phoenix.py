@@ -16,7 +16,7 @@ from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, dige
                            demo_plan, recovery_plan, verify_file, capture_motion_evidence,
                            assess_evidence, run_disk_task, initialize_recording, motion_settings)
 
-VERSION = "0.4.17"
+VERSION = "0.4.18"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
@@ -72,8 +72,10 @@ class Phoenix:
         # the power was off would otherwise resume the print shifted.
         self.home_xy_enabled = config.getboolean("home_xy", True)
         self.home_xy_custom = bool(config.get("home_xy_gcode", "").strip())
-        self.home_xy = macro.load_template(config, "home_xy_gcode",
-                                           "G28 X Y" if self.home_xy_enabled else "")
+        # Older installs have an explicit empty template. Klipper applies a
+        # template default only when the option is absent.
+        self.home_xy = (macro.load_template(config, "home_xy_gcode")
+                        if self.home_xy_custom else None)
         self.directory = config.get("state_path", "~/printer_data/phoenix")
         self.vsd = self.printer.load_object(config, "virtual_sdcard")
         self.move = self.printer.load_object(config, "gcode_move")
@@ -1601,7 +1603,10 @@ class Phoenix:
             self._move_machine(self.plan["lift"], self.z_speed)
             if home_mode != "off":
                 before = self._z_frame()
-                self.home_xy.run_gcode_from_command()
+                if self.home_xy is not None:
+                    self.home_xy.run_gcode_from_command()
+                else:
+                    self.gcode.run_script_from_command("G28 X Y")
                 # A safe_z_home z_hop may lift higher: travel there, lower at park.
                 z = self._checked_xy_homing_z(before, self.plan["lift"][2])
                 # Homing macros may clear the mesh (BED_MESH_CLEAR); RESUME needs it back.

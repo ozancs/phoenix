@@ -220,7 +220,7 @@ class Printer:
 
     def load_template(self, config, name, default=""):
         def run():
-            text = config.get(name) or default
+            text = config.get(name, default)
             if text:
                 self.gcode.run_script_from_command(text)
         return SimpleNamespace(run_gcode_from_command=run)
@@ -464,6 +464,30 @@ class AdapterTests(unittest.TestCase):
         p.cmd_PREPARE(Command())
         self.assertIn("G28 X Y", self.printer.gcode.commands)
         self.assertEqual(p.phase, "prepared")
+
+    def test_legacy_empty_template_honors_saved_xy_choice_after_restart(self):
+        self.printer.settings["homing_override"] = {"gcode": "G28"}
+        self.config.values["home_xy_gcode"] = ""
+        p = self.interrupted()
+        p.cmd_HOME_XY(Command(MODE="G28", CONFIRM=1))
+        boot = Phoenix(self.config)
+        boot._ready()
+        self.addCleanup(boot.writer.flush)
+        boot.checks = {key: True for key in CHECKS}
+        self.assertEqual(boot.get_status(0)["home_xy"], "g28")
+        boot.cmd_PREPARE(Command())
+        self.assertEqual([c for c in self.printer.gcode.commands if c.startswith("G28")],
+                         ["G28 X Y"])
+
+    def test_legacy_empty_template_respects_explicit_off(self):
+        self.config.values.update(home_xy_gcode="", home_xy=False)
+        self.interrupted()
+        boot = Phoenix(self.config)
+        boot._ready()
+        self.addCleanup(boot.writer.flush)
+        boot.checks = {key: True for key in CHECKS}
+        boot.cmd_PREPARE(Command())
+        self.assertFalse(any(c.startswith("G28") for c in self.printer.gcode.commands))
 
     def test_home_xy_choice_from_config(self):
         self.printer.settings["homing_override"] = {"gcode": "G28"}
