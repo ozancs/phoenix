@@ -145,6 +145,7 @@ class RecoveryHardeningTests(unittest.TestCase):
     def test_resume_heats_bed_before_nozzle_and_restores_chamber(self):
         self.printer.objects["heater_bed"] = SimpleNamespace(get_status=lambda t: {"target": 0.})
         p = self.interrupted()
+        self.printer.objects["heater_generic chamber"] = SimpleNamespace(get_status=lambda t: {"target": 0.})
         p.job["checkpoints"][-1]["heaters"] = {"chamber": 45.}
         p.cmd_PREPARE(Command())
         before = len(self.printer.gcode.commands)

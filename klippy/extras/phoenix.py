@@ -16,7 +16,7 @@ from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, dige
                            demo_plan, recovery_plan, verify_file, capture_motion_evidence,
                            assess_evidence, run_disk_task, initialize_recording, motion_settings)
 
-VERSION = "0.4.16"
+VERSION = "0.4.17"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
@@ -80,7 +80,7 @@ class Phoenix:
         self.active = False
         self.active_file = None
         self.recovery_off_file = None
-        self.manual_used_file = None
+        self.optional_warnings = set()
         self.phase = "idle"
         self.reason = ""
         self.job = None
@@ -120,6 +120,7 @@ class Phoenix:
         for name in ("SETUP_HOME", "SETUP_JOG", "DEMO_START", "DEMO_CHECK", "DEMO_RECOVER", "DEMO_EXIT"):
             self.gcode.register_command("_PHOENIX_" + name,
                                         self._print_safe_command(name, getattr(self, "cmd_" + name)))
+        self.printer.register_event_handler("toolhead:update_extra_axes", self._axes_changed)
         self.printer.register_event_handler("klippy:ready", self._ready)
         self.printer.register_event_handler("klippy:shutdown", self._shutdown)
         self.printer.register_event_handler("stepper_enable:motor_off", self._motor_off)
@@ -151,6 +152,9 @@ class Phoenix:
             except Exception as exc:
                 if not printing:
                     raise
+                if name in ("STATUS", "ANALYZE", "CLOSE_PROMPT"):
+                    self._warn_optional(name, exc)
+                    return
                 self._disable_recording(str(exc))
         return dispatch
 
@@ -853,9 +857,14 @@ class Phoenix:
             raise ValueError("Additional motion axes are not supported in Phoenix")
         extruder = self._status("extruder")
         limits = self.toolhead.get_status(self.reactor.monotonic())
-        fans = {name: obj.get_status(self.reactor.monotonic())["speed"]
-                for name, obj in self.printer.lookup_objects("fan_generic")}
-        fans["fan"] = self._status("fan").get("speed", 0.)
+        fans = self._accessory_values("fan_generic", "speed")
+        try:
+            speed = float(self._status("fan").get("speed", 0.))
+            if not math.isfinite(speed) or not 0 <= speed <= 1:
+                raise ValueError("invalid fan speed")
+            fans["fan"] = speed
+        except Exception as exc:
+            self._warn_optional("fan", exc)
         objects = self._status("exclude_object")
         exclusions = list(objects.get("excluded_objects", []) or [])
         definitions = objects.get("objects") or []
@@ -882,8 +891,7 @@ class Phoenix:
             "motion_evidence": evidence,
             "extruder_target": extruder.get("target", 0.),
             "bed_target": self._status("heater_bed").get("target", 0.),
-            "heaters": {name.split(" ", 1)[1]: heater.get_status(self.reactor.monotonic()).get("target", 0.)
-                        for name, heater in self.printer.lookup_objects("heater_generic")},
+            "heaters": self._accessory_values("heater_generic", "target"),
             "excluded_objects": exclusions,
             "fans": fans,
             "pressure_advance": extruder.get("pressure_advance", 0.),
@@ -1053,35 +1061,50 @@ class Phoenix:
             logging.exception("Phoenix status notification failed")
         self._safe_notice(self.error + " Phoenix has not cancelled the print.")
 
+    def _axes_changed(self, *args):
+        # Independent MANUAL_STEPPER commands never enter the toolhead.
+        if self.active:
+            try:
+                if len(self.toolhead.get_position()) != 4:
+                    self._disable_recording("Additional toolhead axis registered (GCODE_AXIS)")
+            except Exception as exc:
+                self._disable_recording(str(exc))
+
+    def _warn_optional(self, key, exc):
+        if key not in self.optional_warnings:
+            self.optional_warnings.add(key)
+            logging.warning("Phoenix skipped %s: %s", key, exc)
+
+    def _accessory_values(self, prefix, field):
+        values = {}
+        try:
+            devices = self.printer.lookup_objects(prefix)
+        except Exception as exc:
+            self._warn_optional(prefix, exc)
+            return values
+        for name, obj in devices:
+            try:
+                short = name.split(" ", 1)[1]
+                if not SAFE_NAME.fullmatch(short):
+                    raise ValueError("unsupported accessory name")
+                value = float(obj.get_status(self.reactor.monotonic())[field])
+                if not math.isfinite(value) or value < 0 or (field == "speed" and value > 1):
+                    raise ValueError("invalid accessory reading")
+                values[short if prefix == "heater_generic" else name] = value
+            except Exception as exc:
+                self._warn_optional(name, exc)
+        return values
+
     def _install_runtime_guards(self):
         # Keep Klipper's original dispatch handlers, including macro wrappers.
         # Observe use between samples so enabling then clearing a transform
         # cannot leave apparently valid checkpoints from an unsupported print.
-        mux = getattr(self.gcode, "mux_commands", {}).get("MANUAL_STEPPER")
-        if mux:
-            for name, handler in list(mux[1].items()):
-                def manual(gcmd, original=handler, stepper=name):
-                    try:
-                        changes_state = (any(gcmd.get(key, None) is not None
-                                             for key in ("MOVE", "SET_POSITION"))
-                                         or bool(gcmd.get("GCODE_AXIS", None)))
-                        if changes_state and (self.active or self.vsd.is_cmd_from_sd()
-                                              or self._status("print_stats").get("state")
-                                              in ("printing", "paused")):
-                            self.manual_used_file = getattr(self.vsd, "current_file", None)
-                            if self.active:
-                                self._disable_recording("Manual stepper %s used; its state cannot be restored."
-                                                        % stepper)
-                    except Exception as exc:
-                        self._disable_recording(str(exc))
-                    return original(gcmd)
-                mux[1][name] = manual
         handlers = getattr(self.gcode, "ready_gcode_handlers", {})
-        for name in ("SET_SKEW", "SKEW_PROFILE"):
+        for name in ("SET_SKEW", "SKEW_PROFILE", "SET_Z_THERMAL_ADJUST"):
             original = handlers.get(name)
             if original is None:
                 continue
-            def skew(gcmd, handler=original):
+            def transform(gcmd, handler=original):
                 result = handler(gcmd)
                 if self.active:
                     try:
@@ -1089,7 +1112,7 @@ class Phoenix:
                     except Exception as exc:
                         self._disable_recording(str(exc))
                 return result
-            handlers[name] = skew
+            handlers[name] = transform
 
     def _compatible(self):
         settings = self._settings()
@@ -1097,11 +1120,21 @@ class Phoenix:
         if settings.get("printer", {}).get("kinematics") not in (
                 "cartesian", "corexy", "limited_cartesian", "limited_corexy"):
             raise ValueError("Phoenix supports Cartesian and CoreXY printers")
-        unsupported = ("dual_carriage", "z_thermal_adjust", "bed_tilt",
-                       "bed_mesh_offset", "extruder1")
+        unsupported = ("dual_carriage", "bed_mesh_offset", "extruder1")
         for section in settings:
             if any(section == key or section.startswith(key + " ") for key in unsupported):
                 raise ValueError("Unsupported recovery configuration: " + section)
+        tilt = self.printer.lookup_object("bed_tilt", None)
+        if "bed_tilt" in settings and (tilt is None or any(
+                getattr(tilt, axis + "_adjust", None) != 0. for axis in "xyz")):
+            raise ValueError("Active or unknown bed tilt cannot be restored")
+        thermal = self.printer.lookup_object("z_thermal_adjust", None)
+        if "z_thermal_adjust" in settings and (
+                thermal is None or getattr(thermal, "z_adjust_mm", None) != 0.
+                or getattr(thermal, "last_z_adjust_mm", None) != 0.
+                or (getattr(thermal, "adjust_enable", True)
+                    and getattr(thermal, "temp_coeff", None) != 0.)):
+            raise ValueError("Active thermal Z correction cannot be restored")
         skew = self.printer.lookup_object("skew_correction", None)
         if skew is not None and any(getattr(skew, axis + "_factor", 0.) != 0.
                                     for axis in ("xy", "xz", "yz")):
@@ -1111,9 +1144,6 @@ class Phoenix:
                 raise ValueError("Manual stepper linked to GCODE_AXIS: " + name)
         if len(self.toolhead.get_position()) != 4:
             raise ValueError("Additional toolhead axes cannot be restored")
-        current = getattr(self.vsd, "current_file", None)
-        if current is not None and current is self.manual_used_file:
-            raise ValueError("Manual stepper used in this print; its state cannot be restored")
         if not settings.get("force_move", {}).get("enable_force_move", False):
             raise ValueError("Enable [force_move] enable_force_move: True for explicit recovery")
 
@@ -1165,6 +1195,7 @@ class Phoenix:
             if getattr(self.vsd, "current_file", None) is not current:
                 raise ValueError("Print file changed while Phoenix initialized; recording was not activated")
             self.job = job
+            self.optional_warnings.clear()
             self.active, self.phase, self.layer_z = True, "recording", None
             self.active_file = current
             self.error = None
@@ -1174,8 +1205,11 @@ class Phoenix:
             self._event("recording_started")
             if replace_recovery:
                 self._restore_idle_timeout()
-                self.gcode.respond_raw("// action:prompt_end")
-                gcmd.respond_info("New print started. Previous Phoenix recovery was discarded automatically.")
+                try:
+                    self.gcode.respond_raw("// action:prompt_end")
+                    gcmd.respond_info("New print started. Previous Phoenix recovery was discarded automatically.")
+                except Exception as exc:
+                    self._warn_optional("previous recovery notification", exc)
         except Exception as exc:
             # Do not submit the old job over the worker's partially completed
             # transaction. Existing journal/fence logic handles restart recovery.
@@ -1207,7 +1241,7 @@ class Phoenix:
             self.layer_z = z
         except Exception as exc:
             self.layer_z = None
-            self._disable_recording("Invalid PHOENIX_LAYER: " + str(exc))
+            self._warn_optional("PHOENIX_LAYER", exc)
 
     def get_status(self, eventtime):
         # Moonraker may query objects while Klipper still connects to its MCUs.
@@ -1229,7 +1263,11 @@ class Phoenix:
         demo["home_modes"] = ["keep", "xy"] if demo["home_xy_available"] else ["keep"]
         demo["park_source"] = "saved_profile" if self.profile_ready else "example"
         demo["homed_axes"] = self.toolhead.get_status(eventtime).get("homed_axes", "")
-        demo["heaters_off"] = self._demo_heaters_off()
+        try:
+            demo["heaters_off"] = self._demo_heaters_off()
+        except Exception as exc:
+            self._warn_optional("demo heater check", exc)
+            demo["heaters_off"] = False
         demo["can_start"] = (demo["phase"] == "ready" and self.phase == "idle" and not self.busy
                              and not self.vsd.is_active() and demo["heaters_off"]
                              and all(axis in demo["homed_axes"] for axis in "xyz")
@@ -1599,12 +1637,19 @@ class Phoenix:
             self.notice = notice
             self.cmd_PROMPT(gcmd)
 
+    def _available_heaters(self, point):
+        for name, value in point.get("heaters", {}).items():
+            if self.printer.lookup_object("heater_generic " + name, None) is None:
+                self._warn_optional("heater_generic " + name, "no longer configured")
+                continue
+            yield name, value
+
     def _restore_process(self):
         target = self.target
         bed = self.printer.lookup_object("heater_bed", None)
         if bed:
             self.gcode.run_script_from_command("M140 S%.3f" % target["bed_target"])
-        for name, value in target.get("heaters", {}).items():
+        for name, value in self._available_heaters(target):
             self.gcode.run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.3f" % (name, value))
         # Bed first: the nozzle must not ooze at park after "cleaned" was confirmed.
         if bed and target["bed_target"]:
@@ -1628,6 +1673,9 @@ class Phoenix:
                 if self.printer.lookup_object("fan", None):
                     self.gcode.run_script_from_command("M106 S%.6f" % (value * 255.))
             else:
+                if self.printer.lookup_object(name, None) is None:
+                    self._warn_optional(name, "no longer configured")
+                    continue
                 fan_name = name.split(" ", 1)[1]
                 if not SAFE_NAME.fullmatch(fan_name):
                     raise ValueError("Unsupported generic fan name")
@@ -1694,6 +1742,7 @@ class Phoenix:
         self.busy = True
         try:
             # Refusals here leave the position known: stay prepared, keep the fence.
+            self._compatible()
             verify_file(self.job["file"], self.vsd.sdcard_dirname, self.target["offset"])
             if self.vsd.is_active():
                 raise ValueError("Another print is active")
@@ -1776,7 +1825,7 @@ class Phoenix:
                 self.gcode.run_script_from_command("M140 S%.3f" % point["bed_target"])
                 done.append("bed %.0f C" % point["bed_target"])
             if bed_on:
-                for name, value in point.get("heaters", {}).items():
+                for name, value in self._available_heaters(point):
                     if SAFE_NAME.fullmatch(name) and value:
                         self.gcode.run_script_from_command(
                             "SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.3f" % (name, value))

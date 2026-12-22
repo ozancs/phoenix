@@ -22,8 +22,8 @@ class PrintIsolationTests(unittest.TestCase):
         for value in ("bad", "nan", "inf", -1, None):
             with self.subTest(value=value):
                 self.printer.gcode.handlers["PHOENIX_LAYER"](Command(Z=value))
-                self.assertFalse(p.active)
-                self.assertIn("Invalid PHOENIX_LAYER", p.error)
+                self.assertTrue(p.active)
+                self.assertIsNone(p.layer_z)
         self.assertEqual(self.printer.toolhead.moves, [])
 
     def test_recovery_and_setup_commands_in_print_are_noops(self):
@@ -58,7 +58,7 @@ class PrintIsolationTests(unittest.TestCase):
         with patch.object(cmd, "get", side_effect=RuntimeError("observer failed")):
             self.printer.gcode.mux_commands["MANUAL_STEPPER"][1]["aux"](cmd)
         self.assertEqual(calls, [cmd])
-        self.assertFalse(p.active)
+        self.assertTrue(p.active)
 
     def test_original_manual_safety_error_is_not_swallowed(self):
         p = self.start()
@@ -79,6 +79,66 @@ class PrintIsolationTests(unittest.TestCase):
             self.printer.gcode.ready_gcode_handlers["SET_SKEW"](cmd)
         self.assertEqual(calls, [cmd])
         self.assertFalse(p.active)
+
+    def test_accessory_failures_skip_only_unavailable_values(self):
+        def broken(t):
+            raise RuntimeError("device offline")
+        for name in ("fan", "fan_generic bad", "heater_generic bad"):
+            self.printer.objects[name] = SimpleNamespace(get_status=broken)
+        self.printer.objects["fan_generic good"] = SimpleNamespace(get_status=lambda t: {"speed": .3})
+        self.printer.objects["heater_generic good"] = SimpleNamespace(get_status=lambda t: {"target": 40})
+        p = self.start()
+        with self.assertLogs(level="WARNING"):
+            point = p._snapshot()
+            status = p.get_status(100.)
+        self.assertEqual(point["fans"], {"fan_generic good": .3})
+        self.assertEqual(point["heaters"], {"good": 40})
+        self.assertFalse(status["demo"]["heaters_off"])
+        self.assertTrue(p.active)
+
+    def test_removed_accessories_do_not_abort_resume(self):
+        p = self.interrupted()
+        point = p.job["checkpoints"][-1]
+        point["heaters"] = {"chamber": 45.}
+        point["fans"]["fan_generic case"] = .3
+        p.cmd_PREPARE(Command())
+        with self.assertLogs(level="WARNING"):
+            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertTrue(p.active)
+        self.assertFalse(any("HEATER=chamber" in c or "FAN=case" in c
+                             for c in self.printer.gcode.commands))
+
+    def test_axis_added_at_park_refuses_return_without_losing_record(self):
+        p = self.interrupted()
+        p.cmd_PREPARE(Command())
+        before = list(self.printer.toolhead.moves)
+        self.printer.toolhead.position.append(0.)
+        with self.assertRaisesRegex(ValueError, "Additional toolhead"):
+            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+        self.assertEqual(self.printer.toolhead.moves, before)
+        self.assertEqual(p.phase, "prepared")
+
+    def test_failed_status_query_keeps_recording(self):
+        p = self.start()
+        with patch.object(p, "get_status", side_effect=RuntimeError("status unavailable")), self.assertLogs(level="WARNING"):
+            self.printer.gcode.handlers["PHOENIX_STATUS"](Command(JSON=1, DETAILS=1))
+        self.assertTrue(p.active)
+        self.assertEqual(p.journal.load()["phase"], "recording")
+
+    def test_inactive_transforms_are_allowed_but_offsets_are_not(self):
+        self.printer.settings.update(bed_tilt={}, z_thermal_adjust={})
+        tilt = SimpleNamespace(x_adjust=0., y_adjust=0., z_adjust=0.)
+        thermal = SimpleNamespace(adjust_enable=False, temp_coeff=.01, z_adjust_mm=0., last_z_adjust_mm=0.)
+        self.printer.objects.update(bed_tilt=tilt, z_thermal_adjust=thermal)
+        p = self.start()
+        self.assertTrue(p.active)
+        tilt.x_adjust = .001
+        with self.assertRaisesRegex(ValueError, "bed tilt"):
+            p._compatible()
+        tilt.x_adjust = 0.
+        thermal.last_z_adjust_mm = .1
+        with self.assertRaisesRegex(ValueError, "thermal"):
+            p._compatible()
 
     def test_end_disk_work_runs_off_reactor_without_waiting_for_motion(self):
         p = self.start()

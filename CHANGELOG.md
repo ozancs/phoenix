@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.17 - 2026-12-22
+
+- Independent manual stepper moves keep recovery recording. Extra toolhead axes still disable recovery.
+- Skip unavailable auxiliary fan and heater readings, removed accessories, invalid layer hints and failed UI queries without losing checkpoints.
+- Allow inactive bed tilt and thermal Z correction with no residual offset. Recheck motion compatibility before returning from park.
+
 ## 0.4.16 - 2026-12-11
 
 - Changing the printer configuration after a power loss no longer blocks recovery. Macros, heaters, fans, sensors, pressure advance and other modules may change. Recovery stops only when kinematics or stepper geometry (rotation distance, microsteps, gear ratio, step/dir pins, travel limits) changed, and the message names the changed section.

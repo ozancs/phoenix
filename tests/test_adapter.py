@@ -782,29 +782,33 @@ class AdapterTests(unittest.TestCase):
         self.phoenix._install_runtime_guards()
         return handlers["aux"], calls
 
-    def test_manual_move_mid_print_continues_and_closes_both_journals(self):
+    def test_independent_moves_preserve_checkpoints_and_continue_recording(self):
         command, calls = self.install_manual_guard()
         p = self.start_sd()
-        cmd = Command(MOVE=10)
-        command(cmd)
-        self.assertEqual(calls, [cmd])
-        self.assertFalse(p.active)
-        self.assertEqual(p.journal.load()["phase"], "recovery_off")
-        for path in p.journal.directory.glob("journal-*.json"):
-            self.assertEqual(json.loads(path.read_text())["body"]["payload"]["phase"], "recovery_off")
-        revision = p.revision
-        p.cmd_START(Command())
-        self.assertEqual(revision, p.revision)
-        self.printer.sd.current_file = object()
-        p.cmd_START(Command())
+        self.printer.sd.active, self.printer.sd.from_sd = True, False
+        self.printer.stats["state"] = "printing"
+        p._sample(100.)
+        p.writer.flush()
+        before = p.journal.load()
+        self.assertTrue(before["checkpoints"])
+        for cmd in (Command(MOVE=10), Command(SET_POSITION=0), Command(MOVE=0, SYNC=0)):
+            command(cmd)
+        self.assertEqual(len(calls), 3)
+        self.printer.sd.file_position += 4
+        p._sample(102.)
+        p.writer.flush()
+        after = p.journal.load()
+        self.assertEqual(before["id"], after["id"])
+        self.assertEqual(len(after["checkpoints"]), len(before["checkpoints"]) + 1)
+        self.assertEqual(after["phase"], "recording")
         self.assertTrue(p.active)
+        self.assertFalse(any("recovery off" in line for line in self.printer.gcode.lines))
 
-    def test_manual_move_before_start_hook_disables_only_this_file(self):
+    def test_auxiliary_move_before_start_hook_still_records(self):
         command, calls = self.install_manual_guard()
         self.printer.sd.from_sd = True
         command(Command(SET_POSITION=0))
-        p = self.start_sd()
-        self.assertFalse(p.active)
+        self.assertTrue(self.start_sd().active)
         self.assertEqual(len(calls), 1)
 
     def test_idle_auxiliary_move_does_not_disable_next_print(self):
@@ -839,6 +843,8 @@ class AdapterTests(unittest.TestCase):
         command, calls = self.install_manual_guard()
         p = self.start_sd()
         command(Command(GCODE_AXIS="A"))
+        self.printer.toolhead.position.append(0.)
+        p._axes_changed()
         self.assertFalse(p.active)
         self.assertEqual(len(calls), 1)
         p.cmd_END(Command())
