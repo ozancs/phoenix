@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.19 - 2026-12-22
+
+- The empty-bed demo now offers Home X/Y after you confirm G28 X Y for recovery on a printer with a homing override. Keep remains available to skip homing.
+
 ## 0.4.18 - 2026-12-22
 
 - Fix Lift and Park silently skipping XY homing when an older config contains an empty `home_xy_gcode` option. The saved G28 choice now runs `G28 X Y` after lifting. Explicit Off and custom routines are preserved.

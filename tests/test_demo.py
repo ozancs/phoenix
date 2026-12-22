@@ -186,6 +186,34 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(self.phoenix.demo["home_mode"], "keep")
         self.assertEqual(self.printer.toolhead.position[:3], self.phoenix.demo["plan"]["origin"])
 
+    def test_approved_override_homes_xy_after_lift_and_returns(self):
+        self.printer.settings["homing_override"] = {"gcode": "G28 Y\nG28 X"}
+        p = self.phoenix
+        p.cmd_HOME_XY(Command(MODE="G28", CONFIRM=1))
+        self.start()
+        self.checks()
+        self.assertTrue(p.get_status(0)["demo"]["home_xy_available"])
+        self.assertTrue(any("HOME_MODE=XY" in line for line in self.printer.gcode.lines))
+        def xy(script):
+            self.assertEqual(script, "G28 X Y")
+            self.assertEqual(self.printer.toolhead.position[:3], p.demo["plan"]["lift"])
+            for axis in (1, 0):
+                p._homing_begin(SimpleNamespace(get_axes=lambda: [axis]), [])
+        self.printer.gcode.on_command = xy
+        p.cmd_DEMO_RECOVER(Command(CONFIRM=1, HOME_MODE="XY"))
+        self.assertEqual(self.printer.gcode.commands, ["G28 X Y"])
+        self.assertEqual(p.demo["phase"], "complete")
+        self.assertEqual(self.printer.toolhead.position[:3], p.demo["plan"]["origin"])
+
+    def test_saved_off_keeps_override_out_of_demo(self):
+        self.printer.settings["homing_override"] = {"gcode": "G28"}
+        self.phoenix.cmd_HOME_XY(Command(MODE="OFF", CONFIRM=1))
+        self.start()
+        self.checks()
+        self.assertFalse(self.phoenix.get_status(0)["demo"]["home_xy_available"])
+        self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1))
+        self.assertEqual(self.printer.gcode.commands, [])
+
     def test_keep_position_option_works_without_custom_homing(self):
         self.start()
         self.checks()

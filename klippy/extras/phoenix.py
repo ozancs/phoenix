@@ -16,7 +16,7 @@ from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, dige
                            demo_plan, recovery_plan, verify_file, capture_motion_evidence,
                            assess_evidence, run_disk_task, initialize_recording, motion_settings)
 
-VERSION = "0.4.18"
+VERSION = "0.4.19"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
@@ -544,9 +544,9 @@ class Phoenix:
             self.cmd_PROMPT(gcmd)
 
     def _demo_home_available(self):
-        # Do not bypass machine-specific homing routines, or execute unknown
-        # macros that could heat, probe or home Z during an XY-only demo step.
-        return not any(name in self._settings() for name in ("homing_override", "gcode_macro g28"))
+        # Only run the same G28 X Y path approved for real recovery.
+        # A custom home_xy_gcode template may do more than home X/Y.
+        return self._find_home_xy_mode() == "g28"
 
     def _demo_guard(self, gcmd, homed=False, cold=True):
         if self.busy:
@@ -589,8 +589,10 @@ class Phoenix:
             send("text Pretend power was lost here. The actual printer is still powered and its position is known.")
             send("text Saved demo point: X=%.1f Y=%.1f Z=%.1f" % tuple(self.demo["plan"]["origin"]))
             send("text Next: lift, park, simulate warm-up, signal with the fan, then return. Z is not homed.")
-            if not self._demo_home_available():
-                send("text Your printer uses custom homing. Demo can keep the existing home position because no power or position was actually lost. Your homing routine will not be changed or run.")
+            if self._demo_home_available():
+                send("text Choose Home X/Y and continue to test G28 X Y after the lift.")
+            else:
+                send("text XY homing is unavailable with the current recovery settings. This demo keeps the existing home position.")
             for key, label in (("position_ok", "The nozzle is at the shown point; nothing moved"),
                                ("path_clear", "The bed and parking/return path are clear")):
                 checked = self.demo["checks"][key]
@@ -678,7 +680,7 @@ class Phoenix:
             self._demo_progress("lifting", "Lifting for clearance.")
             self._demo_move(plan["lift"], self.z_speed)
             if mode == "XY":
-                self._demo_progress("homing", "Homing X and Y. Z stays at the clearance height.")
+                self._demo_progress("homing", "Homing X and Y. Z is not homed.")
                 before = self._z_frame()
                 self.gcode.run_script_from_command("G28 X Y")
                 self.toolhead.wait_moves()

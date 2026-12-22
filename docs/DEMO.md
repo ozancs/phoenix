@@ -6,21 +6,20 @@ park profile, source file and print statistics are not modified.
 
 1. Remove prints and other obstacles from the bed/travel area. Turn heater targets off.
 2. If the printer is not homed, the guide asks you to home using its normal controls.
-   Demo does not execute homing macros: user-defined homing may heat the nozzle.
+   Initial homing is separate and may heat the nozzle.
    After homing, turn any heater targets off and recheck the demo.
 3. Preview the generated example XYZ. Confirm the bed/path is clear to start motion.
 4. Phoenix moves to that point and pauses as if a print had been interrupted. It
    does not actually cut power or invalidate the printer's known coordinates.
 5. Confirm the shown position and clear park/return route in the demo checklist.
-6. Choose existing home position (`HOME_MODE=KEEP`) or, with standard homing,
-   home X/Y (`HOME_MODE=XY`, never Z). Custom homing defaults to KEEP: demo never
-   lost position, so re-homing is not necessary to demonstrate the rest of the flow.
-   Simulate recovery: lift, optionally home X/Y, move to the reviewed
-   park point, pretend to heat for two seconds, pulse the standard part fan three
-   times (full power for two seconds, off for one second), restore its prior speed,
-   and return to exactly the same commanded XYZ. No heater, extrusion or file-resume
-   commands are sent. Custom `homing_override` / `G28` macros are neither executed
-   nor bypassed. KEEP works with them and explicitly does not test re-homing.
+6. Choose **Home X/Y and continue** to lift and run `G28 X Y` before parking.
+   This option is available when recovery uses G28, including a confirmed
+   `homing_override` or G28 macro. Only use it if that routine is safe with
+   the bed clear and does not heat, probe or home Z. **Continue using current
+   home position** skips homing. An unconfirmed override, disabled XY homing
+   or a custom `home_xy_gcode` template offers only this second option.
+   The demo parks, simulates warm-up, pulses the part fan three times, restores
+   its previous speed and returns to the example point without extruding.
 7. Finish demo. The head stays at the demo point; no automatic return-to-home move.
 
 Positions derive from the configured axis minimum/maximum, including negative
