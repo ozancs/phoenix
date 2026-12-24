@@ -23,8 +23,15 @@ SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
 SELECTION_TOLERANCE = 0.001
-# Longest delay between attempts while samples keep failing (seconds).
+# Timer delay while no command boundary is available, and the longest delay
+# between attempts while samples keep failing (seconds).
+BOUNDARY_RETRY = 0.1
 FAILURE_RETRY = 10.
+# Queued motion (seconds) that must be left before the file reader is held up.
+MIN_MOTION_BUFFER = 0.75
+# Older checkpoints are kept about this far apart (seconds), so that a short
+# save_interval does not shorten the choice of earlier resume points.
+HISTORY_SPACING = 1.5
 RECORDING_WARNINGS = {
     "skew": "Skew correction is active and cannot be read completely.",
     "thermal_z": "Thermal Z adjustment is active; its correction may differ after a restart.",
@@ -63,7 +70,7 @@ class Phoenix:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        self.interval = config.getfloat("save_interval", 2., minval=0.5)
+        self.interval = config.getfloat("save_interval", 0.5, minval=0.5)
         self.history_size = config.getint("history_size", 30, minval=2, maxval=120)
         self.profile_ready = config.getboolean("profile_ready", False)
         self.profile_error = None
@@ -996,15 +1003,30 @@ class Phoenix:
         # Printing again: the head is back at the print. Clear at once, not only
         # on the next successful checkpoint.
         self._note_paused_position(None)
-        # Sample only BETWEEN complete virtual-SD commands, never while a macro
-        # has yielded mid-command. No reactor yields between this guard and copy.
-        if (not self.vsd.is_active() or self.vsd.is_cmd_from_sd()
-                or self.gcode.get_mutex().test()):
-            return min(self.interval, 0.1)
+        if not self.vsd.is_active() or not self._boundary_reachable():
+            return BOUNDARY_RETRY
         with self.gcode.get_mutex():
+            # The print may have paused, ended or changed while this waited.
+            if (not self.active or not self.vsd.is_active() or self.vsd.is_cmd_from_sd()
+                    or self._file_replaced()):
+                return BOUNDARY_RETRY
             self._store(self._snapshot())
         self.sample_error, self.retry_delay = None, 0.
         return self.interval
+
+    def _boundary_reachable(self):
+        """Whether to queue for the gap between two commands of the file now.
+
+        A checkpoint is only valid between complete commands, never while a
+        macro has yielded halfway. In a dense print that gap is open for an
+        instant, so Phoenix waits for the G-code lock like a console command
+        and gets it when the running command ends. The file reader then rests
+        for 50 ms, which is harmless only while enough motion is queued.
+        """
+        if not self.vsd.is_cmd_from_sd() and not self.gcode.get_mutex().test():
+            return True
+        status = self.toolhead.get_status(self.reactor.monotonic())
+        return (status.get("print_time", 0.) - status.get("estimated_print_time", 0.)) >= MIN_MOTION_BUFFER
 
     def _file_replaced(self):
         current = getattr(self.vsd, "current_file", None)
@@ -1036,7 +1058,8 @@ class Phoenix:
         self._note_objects()
         points = job["checkpoints"]
         # A stationary SD offset does not mean stationary MCU time.
-        if points and points[-1]["offset"] == snapshot["offset"]:
+        if points and (points[-1]["offset"] == snapshot["offset"] or len(points) > 1 and abs(
+                points[-1]["saved_at"] - points[-2]["saved_at"]) < HISTORY_SPACING):
             points = points[:-1]
         points = [without_tracks(point) for point in points] + [snapshot]
         job["checkpoints"] = points[-self.history_size:]

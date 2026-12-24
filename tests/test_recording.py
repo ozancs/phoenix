@@ -45,7 +45,7 @@ class RecordingTests(unittest.TestCase):
              patch.object(p, "_event", side_effect=RuntimeError("event failed")), \
              patch.object(self.printer.gcode, "respond_info", side_effect=RuntimeError("console failed")), \
              self.assertLogs(level="ERROR") as logs:
-            for delay in (p.interval, 4., 8., 10., 10.):
+            for delay in (p.interval, 1., 2., 4., 8., 10., 10.):
                 self.sample(delay)
             self.assertIn("capture failed", self.warning())
         self.assertEqual(len(logs.records), 1)
@@ -171,6 +171,19 @@ class RecordingTests(unittest.TestCase):
         retraction.is_retracted = False
         self.sample()
         self.assertEqual(len(self.saved()["checkpoints"]), 1)
+
+    def test_short_interval_keeps_older_points_apart(self):
+        p = self.printing()
+        for step in range(200):
+            self.printer.sd.file_position += 6
+            with patch("klippy.extras.phoenix.time.time", return_value=1000. + step * .5):
+                p._sample(100.)
+        times = [point["saved_at"] for point in p.job["checkpoints"]]
+        self.assertEqual(times[-1], 1099.5)
+        self.assertEqual(len(times), p.history_size)
+        self.assertGreater(times[-1] - times[0], 40.)
+        p.writer.drain()
+        self.assertEqual([point["saved_at"] for point in self.saved()["checkpoints"]][-1], 1099.5)
 
     def test_recorded_points_are_never_edited_after_the_hand_over(self):
         p = self.printing()

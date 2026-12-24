@@ -68,7 +68,7 @@ class StartupIOTests(unittest.TestCase):
             p.cmd_START(Command())
             delays = [p._sample(100.) - 100. for _ in range(6)]
         self.assertEqual(len(logs.records), 1)  # The same message is logged once.
-        self.assertEqual(delays, [4., 8., 10., 10., 10., 10.])
+        self.assertEqual(delays, [1., 2., 4., 8., 10., 10.])
         self.assertFalse(p.active)
         self.assertFalse(p.busy)
         self.assertIn("disk unavailable", p.get_status(100.)["recording_warning"])

@@ -563,18 +563,39 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Z homing"):
             p._homing_begin(SimpleNamespace(get_axes=lambda: [2]), [])
 
-    def test_sampling_skips_inflight_macro_and_busy_mutex(self):
+    def test_sampling_waits_for_the_running_command_to_end(self):
         p = self.interrupted()
         p.active = True
-        self.printer.sd.active = True
+        sd, mutex, toolhead = self.printer.sd, self.printer.gcode.mutex, self.printer.toolhead
+        sd.active = sd.from_sd = mutex.locked = True
         self.printer.stats["state"] = "printing"
-        self.printer.sd.from_sd = True
+        # Holding the file reader up is only harmless while enough motion is queued.
+        toolhead.queued_motion = 0.2
+        self.assertEqual(p._sample(100.), 100.1)
+        self.assertEqual(p.job["checkpoints"][-1]["offset"], 20)
+        toolhead.queued_motion = 1.
+
+        def command_ends():
+            sd.from_sd, sd.file_position = False, 26
+        mutex.on_wait = command_ends
+        self.assertEqual(p._sample(101.), 101. + p.interval)
+        self.assertEqual(p.job["checkpoints"][-1]["offset"], 26)
+        self.assertFalse(mutex.locked)
+
+    def test_print_that_ends_while_a_sample_waits_gets_no_checkpoint(self):
+        p = self.interrupted()
+        p.active = True
+        sd, mutex = self.printer.sd, self.printer.gcode.mutex
+        sd.active = sd.from_sd = mutex.locked = True
+        self.printer.stats["state"] = "printing"
+        self.printer.toolhead.queued_motion = 1.
+        before = list(p.job["checkpoints"])
+
+        def print_pauses():
+            sd.active = sd.from_sd = False
+        mutex.on_wait = print_pauses
         p._sample(100.)
-        self.assertEqual(len(p.job["checkpoints"]), 2)
-        self.printer.sd.from_sd = False
-        self.printer.gcode.mutex.locked = True
-        p._sample(101.)
-        self.assertEqual(len(p.job["checkpoints"]), 2)
+        self.assertEqual(p.job["checkpoints"], before)
 
     def test_boundary_sample_pairs_offset_and_state(self):
         p = self.interrupted()
