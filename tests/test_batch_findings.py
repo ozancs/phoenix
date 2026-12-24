@@ -241,10 +241,10 @@ class BatchFindingTests(unittest.TestCase):
     def test_kalico_limited_kinematics_are_supported(self):
         for kinematics in ("limited_corexy", "limited_cartesian"):
             self.printer.settings["printer"]["kinematics"] = kinematics
-            self.base.phoenix._compatible()
+            self.base.phoenix._check_supported()
         self.printer.settings["printer"]["kinematics"] = "limited_corexz"
         with self.assertRaisesRegex(ValueError, "Cartesian and CoreXY"):
-            self.base.phoenix._compatible()
+            self.base.phoenix._check_supported()
 
     def test_disabled_idle_timeout_stays_disabled(self):
         # Kalico accepts timeout: 0 to disable the idle timeout.
@@ -255,11 +255,6 @@ class BatchFindingTests(unittest.TestCase):
         self.assertEqual(idle.idle_timeout, 0.)
         p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
         self.assertEqual(idle.idle_timeout, 0.)
-
-    def test_recovery_off_message_is_punctuated(self):
-        p = self.printing()
-        p._disable_recording("Unsupported recovery configuration: extruder1")
-        self.assertIn("extruder1. Phoenix has not cancelled", self.printer.gcode.lines[-1])
 
 
 if __name__ == "__main__":

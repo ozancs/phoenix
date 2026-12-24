@@ -37,11 +37,14 @@ class Command:
 
 class Mutex:
     locked = False
+    on_wait = None
 
     def test(self):
         return self.locked
 
     def __enter__(self):
+        if self.locked:
+            self.on_wait()  # The running command ends and hands the lock over.
         self.locked = True
 
     def __exit__(self, *args):
@@ -105,6 +108,7 @@ class Toolhead:
         self.position = [0., 0., 0., 0.]
         self.moves, self.set_positions = [], []
         self.homed_axes = "xyz"
+        self.queued_motion = 0.
 
     def get_position(self):
         return list(self.position)
@@ -119,7 +123,8 @@ class Toolhead:
 
     def get_status(self, *args):
         return {"axis_minimum": [0., 0., 0.], "axis_maximum": [250., 250., 250.],
-                "homed_axes": self.homed_axes, "max_velocity": 200., "max_accel": 3000.}
+                "homed_axes": self.homed_axes, "max_velocity": 200., "max_accel": 3000.,
+                "print_time": self.queued_motion, "estimated_print_time": 0.}
 
     def move(self, position, speed):
         self.position = list(position)
@@ -759,22 +764,38 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(p.job["id"], "job1")
         self.assertEqual(p.journal.load()["id"], "job1")
 
-    def test_same_open_file_after_error_is_not_a_fresh_print(self):
+    def test_start_hook_in_a_restarted_file_records_again(self):
         p = self.interrupted()
         p.active_file = self.printer.sd.current_file
         self.printer.sd.from_sd = True
         p.cmd_START(Command())
-        self.assertFalse(p.active)
-        self.assertEqual(p.reason, "recovery_off")
+        self.assertTrue(p.active)
+        self.assertNotEqual(p.job["id"], "job1")
 
-    def test_invalid_new_print_disables_recovery_without_cancelling(self):
+    def test_unsupported_print_keeps_the_waiting_recovery(self):
         p = self.interrupted()
-        self.printer.sd.from_sd = True
-        self.printer.settings["printer"]["kinematics"] = "delta"
-        p.cmd_START(Command())
-        self.assertEqual(p.journal.load()["phase"], "recovery_off")
-        self.assertIsNone(p.job)
-        self.assertIn("recovery off for this print", p.error)
+        kinematics = self.printer.settings["printer"]
+        for section, value in ((kinematics, "delta"), (self.printer.settings, None)):
+            with self.subTest(value=value):
+                if value:
+                    section["kinematics"] = value
+                else:
+                    kinematics["kinematics"] = "corexy"
+                    section["extruder1"] = {}
+                self.printer.sd.current_file = object()
+                self.start_sd()
+                self.assertFalse(p.active)
+                self.assertEqual(p.phase, "blocked")
+                self.assertIn("recovery off for this print", p.error)
+                self.assertEqual(p.journal.load()["id"], "job1")
+                if value:
+                    p.cmd_END(Command())
+                else:  # Cancelled: no end hook, only the file is closed.
+                    p._sample(100.)
+                    self.assertEqual(p.phase, "blocked")
+                    self.printer.sd.current_file = None
+                    p._sample(101.)
+                self.assertEqual((p.phase, p.error), ("detected", None))
 
     def start_sd(self):
         self.printer.sd.from_sd = True
@@ -792,124 +813,6 @@ class AdapterTests(unittest.TestCase):
         self.printer.objects["skew_correction"] = SimpleNamespace(
             xy_factor=0., xz_factor=0., yz_factor=0., current_profile_name="saved")
         self.assertTrue(self.start_sd().active)
-
-    def test_each_active_skew_factor_disables_recovery_not_print(self):
-        for axis in ("xy", "xz", "yz"):
-            with self.subTest(axis=axis):
-                self.printer.sd.current_file = object()
-                self.printer.objects["skew_correction"] = SimpleNamespace(**{axis+"_factor": .001})
-                p = self.start_sd()
-                self.assertFalse(p.active)
-                self.assertIn("Active skew", p.error)
-                self.assertEqual(self.printer.gcode.commands, [])
-
-    def test_registered_manual_axis_disables_recovery(self):
-        self.printer.objects["manual_stepper aux"] = SimpleNamespace(axis_gcode_id=0)
-        p = self.start_sd()
-        self.assertFalse(p.active)
-        self.assertIn("GCODE_AXIS", p.error)
-
-    def install_manual_guard(self):
-        calls = []
-        handlers = {"aux": lambda command: calls.append(command)}
-        self.printer.gcode.mux_commands = {"MANUAL_STEPPER": ("STEPPER", handlers)}
-        self.phoenix._install_runtime_guards()
-        return handlers["aux"], calls
-
-    def test_independent_moves_preserve_checkpoints_and_continue_recording(self):
-        command, calls = self.install_manual_guard()
-        p = self.start_sd()
-        self.printer.sd.active, self.printer.sd.from_sd = True, False
-        self.printer.stats["state"] = "printing"
-        p._sample(100.)
-        p.writer.flush()
-        before = p.journal.load()
-        self.assertTrue(before["checkpoints"])
-        for cmd in (Command(MOVE=10), Command(SET_POSITION=0), Command(MOVE=0, SYNC=0)):
-            command(cmd)
-        self.assertEqual(len(calls), 3)
-        self.printer.sd.file_position += 4
-        p._sample(102.)
-        p.writer.flush()
-        after = p.journal.load()
-        self.assertEqual(before["id"], after["id"])
-        self.assertEqual(len(after["checkpoints"]), len(before["checkpoints"]) + 1)
-        self.assertEqual(after["phase"], "recording")
-        self.assertTrue(p.active)
-        self.assertFalse(any("recovery off" in line for line in self.printer.gcode.lines))
-
-    def test_auxiliary_move_before_start_hook_still_records(self):
-        command, calls = self.install_manual_guard()
-        self.printer.sd.from_sd = True
-        command(Command(SET_POSITION=0))
-        self.assertTrue(self.start_sd().active)
-        self.assertEqual(len(calls), 1)
-
-    def test_idle_auxiliary_move_does_not_disable_next_print(self):
-        command, _ = self.install_manual_guard()
-        command(Command(MOVE=10))
-        self.assertTrue(self.start_sd().active)
-
-    def test_manual_enable_alone_does_not_disable_recording(self):
-        command, calls = self.install_manual_guard()
-        p = self.start_sd()
-        command(Command(ENABLE=1))
-        self.assertTrue(p.active)
-        self.assertEqual(len(calls), 1)
-
-    def test_skew_command_is_preserved_and_detected_between_samples(self):
-        skew = SimpleNamespace(xy_factor=0., xz_factor=0., yz_factor=0.)
-        self.printer.objects["skew_correction"] = skew
-        calls = []
-        def original(cmd):
-            calls.append(cmd)
-            skew.xy_factor = .01
-        self.printer.gcode.ready_gcode_handlers = {"SET_SKEW": original}
-        self.phoenix._install_runtime_guards()
-        p = self.start_sd()
-        cmd = Command(XY="1,2,3")
-        self.printer.gcode.ready_gcode_handlers["SET_SKEW"](cmd)
-        self.assertEqual(calls, [cmd])
-        self.assertFalse(p.active)
-        self.assertIn("Active skew", p.error)
-
-    def test_manual_axis_registration_command_disables_without_interrupting(self):
-        command, calls = self.install_manual_guard()
-        p = self.start_sd()
-        command(Command(GCODE_AXIS="A"))
-        self.printer.toolhead.position.append(0.)
-        p._axes_changed()
-        self.assertFalse(p.active)
-        self.assertEqual(len(calls), 1)
-        p.cmd_END(Command())
-        self.assertEqual(p.phase, "idle")
-
-    def test_skew_clear_does_not_disable_recording(self):
-        skew = SimpleNamespace(xy_factor=0., xz_factor=0., yz_factor=0.)
-        self.printer.objects["skew_correction"] = skew
-        self.printer.gcode.ready_gcode_handlers = {"SET_SKEW": lambda cmd: None}
-        self.phoenix._install_runtime_guards()
-        p = self.start_sd()
-        self.printer.gcode.ready_gcode_handlers["SET_SKEW"](Command(CLEAR=1))
-        self.assertTrue(p.active)
-
-    def test_restart_after_recovery_disabled_does_not_offer_old_print(self):
-        p = self.interrupted()
-        self.printer.settings["printer"]["kinematics"] = "delta"
-        self.start_sd()
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.addCleanup(boot.writer.flush)
-        self.assertEqual(boot.phase, "idle")
-        self.assertFalse(boot.get_status(100.)["recovery_available"])
-
-    def test_sampler_detects_runtime_axis_registration(self):
-        p = self.start_sd()
-        self.printer.objects["manual_stepper aux"] = SimpleNamespace(axis_gcode_id=4)
-        with self.assertLogs(level="ERROR"):
-            p._sample(100.)
-        self.assertFalse(p.active)
-        self.assertIn("GCODE_AXIS", p.error)
 
     def test_unhomed_setup_shows_home_before_any_save_or_jog(self):
         self.setup_hooks()

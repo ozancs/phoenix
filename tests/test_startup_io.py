@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import test_adapter
 from test_adapter import Command
+from klippy.extras.phoenix import Phoenix
 import klippy.extras.phoenix_core as core
 
 
@@ -58,19 +59,53 @@ class StartupIOTests(unittest.TestCase):
         self.assertIn("journal_slot_2_ms", p.startup_timing)
         self.assertEqual(self.printer.gcode.commands, [])
 
-    def test_failed_write_never_activates_recording(self):
-        self.printer.sd.from_sd = True
-        with patch.object(core.os, "fsync", side_effect=OSError("disk unavailable")):
-            with self.assertLogs(level="ERROR"):
-                self.phoenix.cmd_START(Command())
-        self.assertIn("disk unavailable", self.phoenix.error)
-        self.assertFalse(self.phoenix.active)
-        self.assertFalse(self.phoenix.busy)
-        self.assertEqual(self.phoenix.phase, "blocked")
-        self.assertIn("error", self.phoenix.startup_timing)
+    def test_start_failure_is_retried_until_the_print_is_recorded(self):
+        p, sd = self.phoenix, self.printer.sd
+        sd.from_sd = True
+        self.printer.stats["state"] = "printing"
+        with patch.object(core.os, "fsync", side_effect=OSError("disk unavailable")), \
+             self.assertLogs(level="ERROR") as logs:
+            p.cmd_START(Command())
+            delays = [p._sample(100.) - 100. for _ in range(6)]
+        self.assertEqual(len(logs.records), 1)  # The same message is logged once.
+        self.assertEqual(delays, [4., 8., 10., 10., 10., 10.])
+        self.assertFalse(p.active)
+        self.assertFalse(p.busy)
+        self.assertIn("disk unavailable", p.get_status(100.)["recording_warning"])
+        self.assertIn("error", p.startup_timing)
+        p._sample(100.)
+        self.assertTrue(p.active)
+        self.assertEqual(p.phase, "recording")
+        self.assertIsNone(p.get_status(100.)["recording_warning"])
         self.assertEqual(self.printer.toolhead.moves, [])
 
-    def run_changed_context(self, change, message):
+    def test_failed_start_is_dropped_when_its_print_ends(self):
+        p = self.phoenix
+        self.printer.sd.from_sd = True
+        with patch.object(core, "file_identity", side_effect=OSError("unreadable")), \
+             self.assertLogs(level="ERROR"):
+            p.cmd_START(Command())
+        self.printer.stats["state"] = "cancelled"
+        p._sample(100.)
+        self.assertEqual(p.phase, "idle")
+        self.assertIsNone(p.start_file)
+
+    def test_unreadable_old_journal_does_not_stop_the_next_print(self):
+        directory = self.root / "state"
+        directory.mkdir()
+        for slot in (0, 1):
+            (directory / ("journal-%d.json" % slot)).write_text("{torn")
+        with self.assertLogs(level="ERROR"):
+            boot = Phoenix(self.config)
+            boot._ready()
+        self.assertEqual(boot.phase, "blocked")
+        self.printer.sd.from_sd = True
+        boot.cmd_START(Command())
+        self.addCleanup(boot.writer.flush)
+        self.assertEqual(boot.phase, "recording")
+        self.assertEqual((directory / "journal-0.damaged").read_text(), "{torn")
+
+    def run_changed_context(self, change):
         self.printer.sd.from_sd = True
         release = threading.Event()
         identity = core.file_identity
@@ -81,21 +116,23 @@ class StartupIOTests(unittest.TestCase):
             return identity(*args)
 
         def tick():
-            change()
-            release.set()
+            if not release.is_set():
+                change()
+                release.set()
 
         self.printer.reactor.on_wait = tick
         with patch.object(core, "file_identity", slow_hash):
             self.phoenix.cmd_START(Command())
-        self.assertIn(message, self.phoenix.error)
         self.assertFalse(self.phoenix.active)
         self.assertFalse(self.phoenix.busy)
+        self.assertEqual(self.phoenix.phase, "idle")
+        self.assertEqual(self.phoenix.journal.load()["phase"], "not_started")
 
     def test_shutdown_while_hashing_cannot_reactivate_recording(self):
-        self.run_changed_context(self.phoenix._shutdown, "shut down")
+        self.run_changed_context(self.phoenix._shutdown)
 
-    def test_replaced_source_while_hashing_is_rejected(self):
-        self.run_changed_context(lambda: setattr(self.printer.sd, "current_file", object()), "file changed")
+    def test_replaced_source_while_hashing_is_not_recorded(self):
+        self.run_changed_context(lambda: setattr(self.printer.sd, "current_file", object()))
 
     def test_duplicate_hook_does_not_repeat_io(self):
         self.printer.sd.from_sd = True

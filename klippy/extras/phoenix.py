@@ -15,13 +15,24 @@ import uuid
 
 from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, digest,
                            demo_plan, recovery_plan, verify_file, capture_motion_evidence,
-                           assess_evidence, run_disk_task, initialize_recording, motion_settings)
+                           assess_evidence, run_disk_task, initialize_recording, motion_settings,
+                           without_tracks)
 
 VERSION = "0.4.19"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
 SELECTION_TOLERANCE = 0.001
+# Longest delay between attempts while samples keep failing (seconds).
+FAILURE_RETRY = 10.
+RECORDING_WARNINGS = {
+    "skew": "Skew correction is active and cannot be read completely.",
+    "thermal_z": "Thermal Z adjustment is active; its correction may differ after a restart.",
+    "bed_tilt": "Bed tilt correction is active; a calibration that was not saved is lost after a restart.",
+    "mesh_offset": "The bed mesh is shifted with BED_MESH_OFFSET.",
+    "extra_axis": "An extra axis is linked with GCODE_AXIS; its position is not restored.",
+    "accessory_unreadable": "A fan or an extra heater could not be read; its setting is not restored.",
+}
 PREPARE_TEXT = {
     "g28": "Prepare recovery lifts Z, homes X and Y (G28 X Y), then parks. Z is not homed; it keeps the saved height.",
     "macro": "Prepare recovery lifts Z, runs home_xy_gcode, then parks. Z is not homed; it keeps the saved height.",
@@ -83,6 +94,11 @@ class Phoenix:
         self.active = False
         self.active_file = None
         self.recovery_off_file = None
+        self.before_off = None  # (phase, reason, error) to return to after an unsupported print
+        self.start_file = None  # print whose recording could not be opened yet
+        self.sample_error = None
+        self.retry_delay = 0.
+        self.objects_seen = None
         self.optional_warnings = set()
         self.phase = "idle"
         self.reason = ""
@@ -123,7 +139,6 @@ class Phoenix:
         for name in ("SETUP_HOME", "SETUP_JOG", "DEMO_START", "DEMO_CHECK", "DEMO_RECOVER", "DEMO_EXIT"):
             self.gcode.register_command("_PHOENIX_" + name,
                                         self._print_safe_command(name, getattr(self, "cmd_" + name)))
-        self.printer.register_event_handler("toolhead:update_extra_axes", self._axes_changed)
         self.printer.register_event_handler("klippy:ready", self._ready)
         self.printer.register_event_handler("klippy:shutdown", self._shutdown)
         self.printer.register_event_handler("stepper_enable:motor_off", self._motor_off)
@@ -155,17 +170,13 @@ class Phoenix:
             except Exception as exc:
                 if not printing:
                     raise
-                if name in ("STATUS", "ANALYZE", "CLOSE_PROMPT"):
-                    self._warn_optional(name, exc)
-                    return
-                self._disable_recording(str(exc))
+                self._warn_optional(name, exc)
         return dispatch
 
     def _ready(self):
         self.toolhead = self.printer.lookup_object("toolhead")
         self.configfile = self.printer.lookup_object("configfile")
         self.ready = True
-        self._install_runtime_guards()
         self._load_setup_profile()
         try:
             self.journal = Journal(self.directory)
@@ -212,7 +223,7 @@ class Phoenix:
                 self.demo = {"phase": "off"}
             return True
         except Exception as exc:
-            self._disable_recording(str(exc))
+            self._warn_optional("closing the previous recovery", exc)
             return True
 
     def _motor_off(self, *args):
@@ -352,7 +363,7 @@ class Phoenix:
         settings = self._settings()
         compatible_error = None
         try:
-            self._compatible()
+            self._check_supported()
         except ValueError as exc:
             compatible_error = str(exc)
         hooks = {"start": [], "end": []}
@@ -555,7 +566,7 @@ class Phoenix:
         if self.phase != "idle" or self.vsd.is_active() or self._status("print_stats").get("state") in ("printing", "paused"):
             raise gcmd.error("Demo requires an idle printer with no interrupted print waiting for recovery.")
         try:
-            self._compatible()
+            self._check_supported()
         except ValueError as exc:
             raise gcmd.error(str(exc))
         if homed and not all(axis in self.toolhead.get_status(self.reactor.monotonic())["homed_axes"] for axis in "xyz"):
@@ -799,14 +810,7 @@ class Phoenix:
         status = self._status("bed_mesh")
         result = {key: copy.deepcopy(status.get(key)) for key in
                   ("profile_name", "mesh_min", "mesh_max", "probed_matrix", "mesh_matrix")}
-        mesh = self.printer.lookup_object("bed_mesh", None)
-        # Runtime mesh offsets are not exposed in get_status; reject them instead
-        # of silently loading an unshifted profile on recovery.
-        if mesh and getattr(mesh, "tool_offset", 0.):
-            raise ValueError("Runtime BED_MESH_OFFSET is not supported in Phoenix")
-        z_mesh = getattr(mesh, "z_mesh", None)
-        if z_mesh and any(getattr(z_mesh, "mesh_offsets", [0., 0.])):
-            raise ValueError("Runtime mesh XY offsets are not supported in Phoenix")
+        z_mesh = getattr(self.printer.lookup_object("bed_mesh", None), "z_mesh", None)
         if z_mesh:
             result["mesh_params"] = copy.deepcopy(z_mesh.get_mesh_params())
             result["raw_probed_matrix"] = copy.deepcopy(z_mesh.probed_matrix)
@@ -814,30 +818,24 @@ class Phoenix:
         return result
 
     def _mesh_record(self):
-        """Mesh stored ONCE per job; checkpoints keep only its id.
+        """Id and data of the active mesh; checkpoints keep only the id.
 
-        Klipper replaces z_mesh on every load/calibration, so object identity is
-        a cheap change detector. Offsets are still rejected on every sample.
+        Klipper replaces z_mesh on every load or calibration and never edits an
+        installed one, so object identity is a cheap change detector and the
+        journal writer may read the grids while the print goes on.
         """
-        mesh = self.printer.lookup_object("bed_mesh", None)
-        if mesh and getattr(mesh, "tool_offset", 0.):
-            raise ValueError("Runtime BED_MESH_OFFSET is not supported in Phoenix")
-        z_mesh = getattr(mesh, "z_mesh", None)
-        if z_mesh and any(getattr(z_mesh, "mesh_offsets", [0., 0.])):
-            raise ValueError("Runtime mesh XY offsets are not supported in Phoenix")
-        if z_mesh is not None and self.mesh_cache and self.mesh_cache[0] is z_mesh:
-            return self.mesh_cache[1], self.mesh_cache[2]
-        full = self._mesh()
-        if z_mesh is not None:
-            # Rounded status matrices are derived again during recovery.
-            record = {key: full[key] for key in ("profile_name", "mesh_min", "mesh_max",
-                                                  "mesh_params", "raw_probed_matrix", "raw_mesh_matrix")}
-        else:
-            record = full
-        record = json.loads(canonical(record).decode("ascii"))
-        mesh_id = digest(record)[:16]
-        self.mesh_cache = (z_mesh, mesh_id, record) if z_mesh is not None else None
-        return mesh_id, record
+        z_mesh = getattr(self.printer.lookup_object("bed_mesh", None), "z_mesh", None)
+        if self.mesh_cache is None or self.mesh_cache[0] is not z_mesh:
+            status = self._status("bed_mesh")
+            record = {key: status.get(key) for key in ("profile_name", "mesh_min", "mesh_max")}
+            if z_mesh is None:
+                record.update((key, status.get(key)) for key in ("probed_matrix", "mesh_matrix"))
+            else:
+                # Rounded status matrices are derived again during recovery.
+                record.update(mesh_params=z_mesh.get_mesh_params(), raw_probed_matrix=z_mesh.probed_matrix,
+                              raw_mesh_matrix=z_mesh.mesh_matrix)
+            self.mesh_cache = (z_mesh, uuid.uuid4().hex[:16], record)
+        return self.mesh_cache[1:]
 
     def _point_mesh(self, point):
         if "mesh_id" in point:
@@ -853,26 +851,46 @@ class Phoenix:
             "SAVE_GCODE_STATE", "SAVE_GCODE_STATE NAME=__PHOENIX_CAPTURE",
             {"NAME": "__PHOENIX_CAPTURE"})
         self.move.cmd_SAVE_GCODE_STATE(command)
-        return copy.deepcopy(self.move.saved_states["__PHOENIX_CAPTURE"])
+        state = copy.deepcopy(self.move.saved_states["__PHOENIX_CAPTURE"])
+        # Coordinates of an extra GCODE_AXIS follow after XYZE and are not restored.
+        return {key: value[:4] if isinstance(value, list) else value for key, value in state.items()}
+
+    def _corrections(self):
+        """Corrections between G-code and machine position that a restart forgets.
+
+        Returns their values for the checkpoint, and warning codes for those
+        that recovery may not reproduce.
+        """
+        values, warnings = {}, []
+        skew = self.printer.lookup_object("skew_correction", None)
+        if skew is not None:
+            values["skew"] = {axis: getattr(skew, axis + "_factor", 0.) for axis in ("xy", "xz", "yz")}
+            if any(values["skew"].values()) and not hasattr(skew, "_update_skew"):
+                warnings.append("skew")
+        thermal = self.printer.lookup_object("z_thermal_adjust", None)
+        if thermal is not None:
+            values["thermal_z"] = {key: getattr(thermal, key, None) for key in
+                                   ("adjust_enable", "temp_coeff", "ref_temperature", "z_adjust_mm")}
+            if (getattr(thermal, "z_adjust_mm", 0.) or getattr(thermal, "last_z_adjust_mm", 0.)
+                    or (getattr(thermal, "adjust_enable", True) and getattr(thermal, "temp_coeff", 0.))):
+                warnings.append("thermal_z")
+        tilt = self.printer.lookup_object("bed_tilt", None)
+        if tilt is not None:
+            values["bed_tilt"] = {axis: getattr(tilt, axis + "_adjust", 0.) for axis in "xyz"}
+            if any(values["bed_tilt"].values()):
+                warnings.append("bed_tilt")
+        mesh = self.printer.lookup_object("bed_mesh", None)
+        offsets = list(getattr(getattr(mesh, "z_mesh", None), "mesh_offsets", (0., 0.)))
+        offsets.append(getattr(mesh, "tool_offset", 0.))
+        if any(offsets):
+            values["mesh_offset"] = dict(zip(("x", "y", "fade"), offsets))
+            warnings.append("mesh_offset")
+        return values, warnings
 
     def _snapshot(self):
-        state = self._save_gcode_state()
-        machine = list(self.toolhead.get_position())
-        if len(machine) != 4:
-            raise ValueError("Additional motion axes are not supported in Phoenix")
-        extruder = self._status("extruder")
-        limits = self.toolhead.get_status(self.reactor.monotonic())
-        fans = self._accessory_values("fan_generic", "speed")
-        try:
-            speed = float(self._status("fan").get("speed", 0.))
-            if not math.isfinite(speed) or not 0 <= speed <= 1:
-                raise ValueError("invalid fan speed")
-            fans["fan"] = speed
-        except Exception as exc:
-            self._warn_optional("fan", exc)
+        """The state of the print between two commands; None where it cannot resume."""
         objects = self._status("exclude_object")
         exclusions = list(objects.get("excluded_objects", []) or [])
-        definitions = objects.get("objects") or []
         if objects.get("current_object") and objects.get("current_object") in exclusions:
             # Inside an excluded object the G-code position is virtual; resuming
             # here would print the excluded object. Earlier checkpoints stay usable.
@@ -881,22 +899,39 @@ class Phoenix:
         if retract and getattr(retract, "is_retracted", False):
             # Do not record a hidden retract state; existing checkpoints remain usable.
             return None
-        mesh_id, mesh_record = self._mesh_record()
+        corrections, warnings = self._corrections()
+        machine = list(self.toolhead.get_position())
+        if len(machine) > 4:
+            warnings.append("extra_axis")
+        fans, fans_read = self._accessory_values("fan_generic", "speed")
+        heaters, heaters_read = self._accessory_values("heater_generic", "target")
+        try:
+            speed = float(self._status("fan").get("speed", 0.))
+            if not math.isfinite(speed) or not 0 <= speed <= 1:
+                raise ValueError("invalid fan speed")
+            fans["fan"] = speed
+        except Exception as exc:
+            self._warn_optional("fan", exc)
+            fans_read = False
+        if not (fans_read and heaters_read):
+            warnings.append("accessory_unreadable")
+        extruder = self._status("extruder")
+        limits = self.toolhead.get_status(self.reactor.monotonic())
+        gcode_position = list(self.move.get_status()["gcode_position"])[:4]
         evidence = capture_motion_evidence(self.printer, self.reactor.monotonic())
         evidence["session_id"] = self.session_id
         return {
             "id": uuid.uuid4().hex[:12], "saved_at": time.time(),
-            "offset": self.vsd.file_position, "machine_position": machine,
-            "gcode_position": list(self.move.get_status()["gcode_position"]),
-            "gcode_state": state, "layer_z": self.layer_z,
-            "z_above_layer": (None if self.layer_z is None else
-                              self.move.get_status()["gcode_position"][2] - self.layer_z),
-            "position_kind": "commanded_not_measured", "mesh_id": mesh_id,
-            "_mesh_record": mesh_record, "_objects": definitions,
+            "offset": self.vsd.file_position, "machine_position": machine[:4],
+            "gcode_position": gcode_position,
+            "gcode_state": self._save_gcode_state(), "layer_z": self.layer_z,
+            "z_above_layer": None if self.layer_z is None else gcode_position[2] - self.layer_z,
+            "position_kind": "commanded_not_measured", "mesh_id": self._mesh_record()[0],
+            "corrections": corrections, "warnings": warnings,
             "motion_evidence": evidence,
             "extruder_target": extruder.get("target", 0.),
             "bed_target": self._status("heater_bed").get("target", 0.),
-            "heaters": self._accessory_values("heater_generic", "target"),
+            "heaters": heaters,
             "excluded_objects": exclusions,
             "fans": fans,
             "pressure_advance": extruder.get("pressure_advance", 0.),
@@ -908,86 +943,122 @@ class Phoenix:
 
     def _sample(self, eventtime):
         try:
-            if not self.active:
-                return eventtime + self.interval
-            self._compatible()
-            if self.writer.error:
-                raise ValueError("Storage failed: " + self.writer.error)
-            stats = self._status("print_stats")
-            if stats.get("state") in ("complete", "cancelled"):
-                self._finish(stats["state"])
-                return eventtime + self.interval
-            if stats.get("state") == "error":
-                if not self.job.get("checkpoints"):
-                    self._block("The print stopped before Phoenix saved a recovery point. "
-                                "Start a new print or discard this recovery.")
-                    return eventtime + self.interval
-                self.active = False
-                self.phase, self.reason = "detected", "print_error"
-                self._event("interrupted")
-                return eventtime + self.interval
-            # Exclusions made while paused or inside an excluded object get no
-            # checkpoint; keep the newest list on the job so recovery has it.
-            excluded_now = list(self._status("exclude_object").get("excluded_objects") or [])
-            if excluded_now and excluded_now != self.job.get("excluded_latest"):
-                self.job["excluded_latest"] = excluded_now
-                self.writer.submit(self.job)
-            if stats.get("state") == "paused":
-                # The pause macro parks the head away from the last checkpoint.
-                # A power loss now must start from the paused position.
-                if not self.gcode.get_mutex().test():
-                    position = list(self.toolhead.get_position())
-                    if self.job.get("paused_position") != position:
-                        self.job["paused_position"] = position
-                        self.writer.submit(self.job)
-                return eventtime + self.interval
-            if self.job.get("paused_position") is not None:
-                # Printing again: the head is back at the print. Clear at once,
-                # not only on the next successful checkpoint.
-                self.job["paused_position"] = None
-                self.writer.submit(self.job)
-            # Sample only BETWEEN complete virtual-SD commands, never while a macro
-            # has yielded mid-command. No reactor yields between this guard and copy.
-            if (not self.vsd.is_active() or self.vsd.is_cmd_from_sd()
-                    or self.gcode.get_mutex().test()):
-                return eventtime + min(self.interval, 0.1)
-            if self.active_file is not None and getattr(self.vsd, "current_file", None) is not self.active_file:
-                raise ValueError("Virtual-SD source changed without a Phoenix start hook")
-            with self.gcode.get_mutex():
-                snapshot = self._snapshot()
-            mesh_record = snapshot.pop("_mesh_record", None) if snapshot else None
-            definitions = snapshot.pop("_objects", None) if snapshot else None
-            if snapshot and snapshot["offset"] < self.job["file"]["size"]:
-                self._note_max_z(snapshot["machine_position"][2])
-                self.job.setdefault("meshes", {})[snapshot["mesh_id"]] = mesh_record
-                if definitions and definitions != self.job.get("objects"):
-                    # Stored once per job so recovery can list objects again.
-                    # Optional data: a bad definition must not stop recording.
-                    try:
-                        self.job["objects"] = json.loads(canonical(definitions).decode("ascii"))
-                    except Exception:
-                        logging.exception("Phoenix could not record object definitions")
-                if (not self.job["checkpoints"] or
-                        snapshot["offset"] != self.job["checkpoints"][-1]["offset"]):
-                    self.job["checkpoints"].append(snapshot)
-                    self.job["checkpoints"] = self.job["checkpoints"][-self.history_size:]
-                else:
-                    # Stationary SD offset does not mean stationary MCU time.
-                    self.job["checkpoints"][-1] = snapshot
-                # Keep the bounded raw trapq tail only on the newest checkpoint.
-                # Older state checkpoints retain capture metadata, not repeated C queues.
-                for older in self.job["checkpoints"][:-1]:
-                    old_motion = older.get("motion_evidence", {})
-                    if old_motion.pop("tracks", None) is not None:
-                        old_motion["tracks_pruned"] = True
-                used = {point.get("mesh_id") for point in self.job["checkpoints"]}
-                self.job["meshes"] = {key: value for key, value in self.job["meshes"].items()
-                                      if key in used}
-                self.writer.submit(self.job)
+            delay = self._record()
         except Exception as exc:
-            logging.exception("Phoenix checkpoint failed")
-            self._disable_recording(str(exc))
-        return eventtime + self.interval
+            delay = self._recording_failed(exc)
+        return eventtime + delay
+
+    def _recording_failed(self, exc):
+        """Keep the job and its checkpoints; return the delay before the next try."""
+        self.sample_error = str(exc)
+        if self.sample_error not in self.optional_warnings:
+            self.optional_warnings.add(self.sample_error)
+            logging.exception("Phoenix checkpoint skipped")
+        self.retry_delay = min(max(self.interval, 2. * self.retry_delay), FAILURE_RETRY)
+        return self.retry_delay
+
+    def _record(self):
+        """One timer tick: follow the print and take a checkpoint when it can resume there.
+
+        Returns the delay before the next tick.
+        """
+        if (self.reason == "recovery_off"
+                and getattr(self.vsd, "current_file", None) is not self.recovery_off_file):
+            self._unsupported_print_ended()
+        if self.start_file is not None and not self.busy:
+            self._retry_start()
+        if not self.active:
+            return self.interval
+        if self.writer.error:
+            self.writer.submit(self.job)
+        state = self._status("print_stats").get("state")
+        if state in ("complete", "cancelled"):
+            self._finish(state)
+            return self.interval
+        if state == "error":
+            self._print_failed()
+            return self.interval
+        if self._file_replaced():
+            self._finish("file_changed")
+            return self.interval
+        # Exclusions made while paused or inside an excluded object get no
+        # checkpoint; keep the newest list on the job so recovery has it.
+        excluded = list(self._status("exclude_object").get("excluded_objects") or [])
+        if excluded != self.job.get("excluded_latest", []):
+            self.job["excluded_latest"] = excluded
+            self.writer.submit(self.job)
+        if state == "paused":
+            # The pause macro parks the head away from the last checkpoint.
+            # A power loss now must start from the paused position.
+            if not self.gcode.get_mutex().test():
+                self._note_paused_position(list(self.toolhead.get_position())[:4])
+            return self.interval
+        # Printing again: the head is back at the print. Clear at once, not only
+        # on the next successful checkpoint.
+        self._note_paused_position(None)
+        # Sample only BETWEEN complete virtual-SD commands, never while a macro
+        # has yielded mid-command. No reactor yields between this guard and copy.
+        if (not self.vsd.is_active() or self.vsd.is_cmd_from_sd()
+                or self.gcode.get_mutex().test()):
+            return min(self.interval, 0.1)
+        with self.gcode.get_mutex():
+            self._store(self._snapshot())
+        self.sample_error, self.retry_delay = None, 0.
+        return self.interval
+
+    def _file_replaced(self):
+        current = getattr(self.vsd, "current_file", None)
+        return (self.active_file is not None and current is not None
+                and current is not self.active_file)
+
+    def _print_failed(self):
+        if not self.job.get("checkpoints"):
+            self._block("The print stopped before Phoenix saved a recovery point. "
+                        "Start a new print or discard this recovery.")
+            return
+        self.active = False
+        self.phase, self.reason = "detected", "print_error"
+        self._event("interrupted")
+
+    def _note_paused_position(self, position):
+        if self.job.get("paused_position") != position:
+            self.job["paused_position"] = position
+            self.writer.submit(self.job)
+
+    def _store(self, snapshot):
+        """Add a checkpoint to the job. Entries are replaced, never edited: the
+        journal writer may still be reading them."""
+        job = self.job
+        if snapshot is None or snapshot["offset"] >= job["file"]["size"]:
+            return
+        self._note_max_z(snapshot["machine_position"][2])
+        job["warnings"] = snapshot["warnings"]
+        self._note_objects()
+        points = job["checkpoints"]
+        # A stationary SD offset does not mean stationary MCU time.
+        if points and points[-1]["offset"] == snapshot["offset"]:
+            points = points[:-1]
+        points = [without_tracks(point) for point in points] + [snapshot]
+        job["checkpoints"] = points[-self.history_size:]
+        used = {point.get("mesh_id") for point in job["checkpoints"]}
+        meshes = dict(job.get("meshes", {}), **{snapshot["mesh_id"]: self._mesh_record()[1]})
+        job["meshes"] = {key: value for key, value in meshes.items() if key in used}
+        self.writer.submit(job)
+
+    def _note_objects(self):
+        """Object definitions, once per job, so recovery can list objects again.
+
+        Klipper builds a new list for every change. A bad definition is optional
+        data and must not cost the checkpoint.
+        """
+        definitions = self._status("exclude_object").get("objects")
+        if not definitions or definitions is self.objects_seen:
+            return
+        self.objects_seen = definitions
+        try:
+            self.job["objects"] = json.loads(canonical(definitions).decode("ascii"))
+        except Exception:
+            logging.exception("Phoenix could not record object definitions")
 
     def _note_max_z(self, z):
         # Highest commanded Z in this job: a finished sequential object may
@@ -996,13 +1067,18 @@ class Phoenix:
             self.job["max_z"] = z
 
     def _finish(self, phase):
-        self.active = False
-        self._restore_idle_timeout()
+        recording, self.active = self.active, False
         def close_record():
-            self.writer.flush()
+            self.writer.drain()
             self.journal.terminal(phase)
             self.journal.clear_fence()
-        run_disk_task(self.reactor, close_record)
+        try:
+            self._restore_idle_timeout()
+            run_disk_task(self.reactor, close_record)
+        except Exception:
+            # Not closed on disk: while recording, the next sample tries again.
+            self.active = recording
+            raise
         self.phase, self.job = "idle", None
         self.validation_issue = None
         self.config_accepted, self.prepared_config = False, None
@@ -1031,49 +1107,22 @@ class Phoenix:
             raise gcmd.error(self.error or "Phoenix is not ready")
 
     def _disable_recording(self, message):
-        """Phoenix failure must not cancel the user's virtual-SD print."""
-        self.active = False
+        """This printer is not supported: say so once and leave the print alone.
+
+        An interrupted print that waits for recovery stays on disk and returns
+        after this one.
+        """
+        self.recovery_off_file = getattr(self.vsd, "current_file", None)
+        if self.reason != "recovery_off":
+            self.before_off = (self.phase, self.reason, self.error)
         self.phase, self.reason = "blocked", "recovery_off"
-        message = str(message).rstrip()
-        if message and message[-1] not in ".!?":
-            message += "."
-        self.error = "Phoenix: recovery off for this print. " + message
-        self.recovery_off_file = self.active_file = getattr(self.vsd, "current_file", None)
-        self.job, self.plan, self.selected = None, None, 0
-        self.checks = {key: False for key in CHECKS}
-        try:
-            self._restore_idle_timeout()
-        except Exception:
-            logging.exception("Phoenix idle timeout restoration failed")
-        # Close BOTH journal generations, including any previous print. Disk work
-        # yields to Klipper's reactor and a storage failure stays non-fatal.
-        def close_record():
-            try:
-                if self.writer:
-                    self.writer.flush()
-            finally:
-                if self.journal:
-                    self.journal.terminal("recovery_off")
-                    self.journal.clear_fence()
-        try:
-            run_disk_task(self.reactor, close_record)
-        except Exception as exc:
-            logging.exception("Phoenix could not invalidate recovery journal")
-            self.error += " Recovery storage could not be cleared: " + str(exc)
-        try:
-            self._event("recovery_disabled")
-        except Exception:
-            logging.exception("Phoenix status notification failed")
+        self.error = "Phoenix: recovery off for this print. %s." % message
+        self._event("recovery_disabled")
         self._safe_notice(self.error + " Phoenix has not cancelled the print.")
 
-    def _axes_changed(self, *args):
-        # Independent MANUAL_STEPPER commands never enter the toolhead.
-        if self.active:
-            try:
-                if len(self.toolhead.get_position()) != 4:
-                    self._disable_recording("Additional toolhead axis registered (GCODE_AXIS)")
-            except Exception as exc:
-                self._disable_recording(str(exc))
+    def _unsupported_print_ended(self):
+        self.phase, self.reason, self.error = self.before_off
+        self._event("complete")
 
     def _warn_optional(self, key, exc):
         if key not in self.optional_warnings:
@@ -1081,12 +1130,13 @@ class Phoenix:
             logging.warning("Phoenix skipped %s: %s", key, exc)
 
     def _accessory_values(self, prefix, field):
-        values = {}
+        """Readable values by name, and whether every accessory could be read."""
+        values, complete = {}, True
         try:
             devices = self.printer.lookup_objects(prefix)
         except Exception as exc:
             self._warn_optional(prefix, exc)
-            return values
+            return values, False
         for name, obj in devices:
             try:
                 short = name.split(" ", 1)[1]
@@ -1098,143 +1148,114 @@ class Phoenix:
                 values[short if prefix == "heater_generic" else name] = value
             except Exception as exc:
                 self._warn_optional(name, exc)
-        return values
+                complete = False
+        return values, complete
 
-    def _install_runtime_guards(self):
-        # Keep Klipper's original dispatch handlers, including macro wrappers.
-        # Observe use between samples so enabling then clearing a transform
-        # cannot leave apparently valid checkpoints from an unsupported print.
-        handlers = getattr(self.gcode, "ready_gcode_handlers", {})
-        for name in ("SET_SKEW", "SKEW_PROFILE", "SET_Z_THERMAL_ADJUST"):
-            original = handlers.get(name)
-            if original is None:
-                continue
-            def transform(gcmd, handler=original):
-                result = handler(gcmd)
-                if self.active:
-                    try:
-                        self._compatible()
-                    except Exception as exc:
-                        self._disable_recording(str(exc))
-                return result
-            handlers[name] = transform
-
-    def _compatible(self):
+    def _check_supported(self):
+        """The only reasons for never recording: recovery could not move this printer."""
         settings = self._settings()
         # Kalico's limited_* variants only cap per-axis acceleration.
         if settings.get("printer", {}).get("kinematics") not in (
                 "cartesian", "corexy", "limited_cartesian", "limited_corexy"):
             raise ValueError("Phoenix supports Cartesian and CoreXY printers")
-        unsupported = ("dual_carriage", "bed_mesh_offset", "extruder1")
         for section in settings:
-            if any(section == key or section.startswith(key + " ") for key in unsupported):
+            if section.split(" ")[0] in ("dual_carriage", "extruder1"):
                 raise ValueError("Unsupported recovery configuration: " + section)
-        tilt = self.printer.lookup_object("bed_tilt", None)
-        if "bed_tilt" in settings and (tilt is None or any(
-                getattr(tilt, axis + "_adjust", None) != 0. for axis in "xyz")):
-            raise ValueError("Active or unknown bed tilt cannot be restored")
-        thermal = self.printer.lookup_object("z_thermal_adjust", None)
-        if "z_thermal_adjust" in settings and (
-                thermal is None or getattr(thermal, "z_adjust_mm", None) != 0.
-                or getattr(thermal, "last_z_adjust_mm", None) != 0.
-                or (getattr(thermal, "adjust_enable", True)
-                    and getattr(thermal, "temp_coeff", None) != 0.)):
-            raise ValueError("Active thermal Z correction cannot be restored")
-        skew = self.printer.lookup_object("skew_correction", None)
-        if skew is not None and any(getattr(skew, axis + "_factor", 0.) != 0.
-                                    for axis in ("xy", "xz", "yz")):
-            raise ValueError("Active skew correction cannot be restored")
-        for name, stepper in self.printer.lookup_objects("manual_stepper"):
-            if getattr(stepper, "axis_gcode_id", None) is not None:
-                raise ValueError("Manual stepper linked to GCODE_AXIS: " + name)
-        if len(self.toolhead.get_position()) != 4:
-            raise ValueError("Additional toolhead axes cannot be restored")
 
     def cmd_START(self, gcmd):
         if not self.vsd.is_cmd_from_sd() or not self.vsd.file_path():
             raise gcmd.error("PHOENIX_START must run inside a virtual-SD print")
         current = getattr(self.vsd, "current_file", None)
-        if current is not None and current is self.recovery_off_file:
-            return
-        try:
-            self._start_recording(gcmd)
-        except Exception as exc:
-            self._disable_recording(str(exc))
-
-    def _start_recording(self, gcmd):
-        if not self.vsd.is_cmd_from_sd() or not self.vsd.file_path():
-            raise gcmd.error("PHOENIX_START must run inside a virtual-SD print")
-        if self.busy or self.demo["phase"] != "off":
-            self._require(gcmd, ("idle",))
-        current = getattr(self.vsd, "current_file", None)
         # A second hook in the same open print is not a new print, even when
         # the slicer and PRINT_START both contain PHOENIX_START.
-        if self.active and current is not None and current is self.active_file:
+        if current is not None and (current in (self.recovery_off_file, self.start_file)
+                                    or self.active and current is self.active_file):
             return
-        fresh_file = current is not None and current is not self.active_file
-        replace_recovery = (fresh_file and self.writer is not None
-                            and self.phase in ("recording", "detected", "prepared", "blocked"))
-        if not replace_recovery:
-            self._require(gcmd, ("idle",))
         try:
-            self._compatible()
-            # Copy all Klipper-owned state before yielding. The worker sees no APIs.
-            path, root = self.vsd.file_path(), self.vsd.sdcard_dirname
-            settings = copy.deepcopy(self._settings())
+            self._check_supported()
+        except ValueError as exc:
+            self._disable_recording(str(exc))
+            return
+        try:
+            self._start_recording()
         except Exception as exc:
-            raise gcmd.error(str(exc))
+            self._recording_failed(exc)
+
+    def _start_recording(self):
+        """Open a new job on disk. While start_file is set, the timer tries again."""
+        current = self.start_file = getattr(self.vsd, "current_file", None)
+        replace_recovery = self.job is not None
+        # Copy all Klipper-owned state before yielding. The worker sees no APIs.
+        path, root = self.vsd.file_path(), self.vsd.sdcard_dirname
+        settings = copy.deepcopy(self._settings())
         metadata = {"id": uuid.uuid4().hex, "phase": "recording", "checkpoints": [],
                     "started_at": time.time(), "version": VERSION}
         self.active, self.busy, self.phase = False, True, "starting"
+        self.demo = {"phase": "off"}
         self._event("recording_initializing")
         timings = {"replaced_recovery": replace_recovery}
         started = time.monotonic()
         logging.info("Phoenix startup begin: version=%s replace=%s", VERSION, replace_recovery)
+
+        def open_job():
+            if self.writer is None:
+                self.journal = Journal.replace_damaged(self.directory)
+                self.writer = JournalWriter(self.journal)
+            return initialize_recording(self.writer, self.journal, path, root, metadata,
+                                        settings, replace_recovery, timings)
         try:
-            job = run_disk_task(self.reactor, lambda: initialize_recording(
-                self.writer, self.journal, path, root, metadata, settings, replace_recovery, timings))
-            if self.shutdown_seen:
-                raise ValueError("Printer shut down while Phoenix initialized; recording was not activated")
-            if getattr(self.vsd, "current_file", None) is not current:
-                raise ValueError("Print file changed while Phoenix initialized; recording was not activated")
-            self.job = job
-            self.optional_warnings.clear()
-            self.active, self.phase, self.layer_z = True, "recording", None
-            self.active_file = current
-            self.error = None
-            self.validation_issue, self.reason = None, ""
-            self.selected, self.plan = 0, None
-            self.checks = {key: False for key in CHECKS}
-            self._event("recording_started")
-            if replace_recovery:
-                self._restore_idle_timeout()
-                try:
-                    self.gcode.respond_raw("// action:prompt_end")
-                    gcmd.respond_info("New print started. Previous Phoenix recovery was discarded automatically.")
-                except Exception as exc:
-                    self._warn_optional("previous recovery notification", exc)
+            self.job = run_disk_task(self.reactor, open_job)
         except Exception as exc:
-            # Do not submit the old job over the worker's partially completed
-            # transaction. Existing journal/fence logic handles restart recovery.
-            self.active, self.phase, self.error = False, "blocked", str(exc)
             timings["error"] = str(exc)
-            raise gcmd.error(str(exc))
+            raise
         finally:
             self.busy = False
             timings["total_ms"] = round((time.monotonic()-started)*1000., 3)
             self.startup_timing = dict(timings)
             logging.info("Phoenix startup timing: %s", json.dumps(timings, sort_keys=True))
+        self.start_file, self.error = None, None
+        self._reset_recording_state()
+        if self.shutdown_seen or getattr(self.vsd, "current_file", None) is not current:
+            # This print is over before anything was recorded.
+            self._finish("not_started")
+            return
+        self.active, self.phase, self.layer_z = True, "recording", None
+        self.active_file = current
+        self._event("recording_started")
+        if replace_recovery:
+            self._restore_idle_timeout()
+            self.gcode.respond_raw("// action:prompt_end")
+            self._safe_notice("New print started. Previous Phoenix recovery was discarded automatically.")
+
+    def _reset_recording_state(self):
+        self.optional_warnings.clear()
+        self.sample_error, self.retry_delay, self.objects_seen = None, 0., None
+        self.validation_issue, self.reason = None, ""
+        self.selected, self.plan = 0, None
+        self.checks = {key: False for key in CHECKS}
+
+    def _retry_start(self):
+        if (getattr(self.vsd, "current_file", None) is self.start_file
+                and self._status("print_stats").get("state") in ("printing", "paused")):
+            self._start_recording()
+        else:
+            self._abandon_start()
+
+    def _abandon_start(self):
+        self.start_file = None
+        self.phase, self.job = "idle", None
+        self._event("not_started")
 
     def cmd_END(self, gcmd):
         if self.reason == "recovery_off":
-            self.phase = "idle"
-            self._event("complete")
-            return
-        if self.active:
+            self._unsupported_print_ended()
+        elif self.start_file is not None:
+            self._abandon_start()
+        elif self.active:
             try:
                 self._finish("complete")
             except Exception as exc:
-                self._disable_recording(str(exc))
+                self._recording_failed(exc)
 
     def cmd_LAYER(self, gcmd):
         try:
@@ -1292,12 +1313,25 @@ class Phoenix:
                 "selected_index": self.selected, "checkpoints": summary,
                 "assumed_position": self._assumed_position()[:3] if points else None,
                 "plan": copy.deepcopy(self.plan),
+                "recording_warning": self._recording_warning(),
                 "storage_error": self.writer.error if self.writer else self.error,
                 "journal_fallback": self.journal.fallback if self.journal else False,
                 "uncertainties": ["axes_assumed_unchanged", "queued_motion", "z_hop", "sample_gap"],
                 "capabilities": {"z_homing": False, "z_hop": True,
                                  "checkpoint_selection": True, "arbitrary_line_selection": False,
                                  "automatic_resume": False}}
+
+    def _recording_warning(self):
+        """What a user should know about the recording of the running print."""
+        if self.start_file is not None and self.sample_error:
+            return "Recording has not started yet: %s. Phoenix keeps trying." % self.sample_error
+        if not self.active:
+            return None
+        if self.writer.error:
+            return "Checkpoints cannot be saved: %s. Phoenix keeps trying." % self.writer.error
+        if self.sample_error:
+            return "The last checkpoint was skipped: %s. Phoenix keeps trying." % self.sample_error
+        return " ".join(RECORDING_WARNINGS[code] for code in self.job.get("warnings", [])) or None
 
     def _analysis(self):
         points = self.job.get("checkpoints", []) if self.job else []
@@ -1388,7 +1422,7 @@ class Phoenix:
             raise
 
     def _validate_recovery_state(self):
-        self._compatible()
+        self._check_supported()
         if self._analysis()["confidence"]["class"] == "unsafe":
             raise ValueError("Recovery evidence is unsafe. Inspect PHOENIX_ANALYZE before continuing.")
         if self.vsd.is_active() or self._status("print_stats").get("state") == "paused":
@@ -1756,7 +1790,7 @@ class Phoenix:
         self.busy = True
         try:
             # Refusals here leave the position known: stay prepared, keep the fence.
-            self._compatible()
+            self._check_supported()
             verify_file(self.job["file"], self.vsd.sdcard_dirname, self.target["offset"])
             if self.vsd.is_active():
                 raise ValueError("Another print is active")

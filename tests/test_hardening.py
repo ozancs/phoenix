@@ -2,6 +2,7 @@
 import re
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from klippy.extras.phoenix import CHECKS, Phoenix, VERSION
 import test_adapter
@@ -30,10 +31,11 @@ class RecoveryHardeningTests(unittest.TestCase):
 
     def test_journal_keeps_one_mesh_for_many_checkpoints(self):
         p = self.printing()
-        for offset, x in ((12, 90.), (20, 95.), (24, 99.)):
+        for number, (offset, x) in enumerate(((12, 90.), (20, 95.), (24, 99.))):
             self.printer.sd.file_position = offset
             self.printer.toolhead.position = [x, 80., 20.4, 55.]
-            p._sample(100.)
+            with patch("klippy.extras.phoenix.time.time", return_value=2000. + 2. * number):
+                p._sample(100.)
         p.writer.flush()
         saved = p.journal.load()
         new = [point for point in saved["checkpoints"] if "mesh_id" in point]

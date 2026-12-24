@@ -13,9 +13,9 @@ Setup checks the configuration and helps you save a park point. It cannot certif
 
 ## Current limits
 
-Independent manual steppers can move during printing. Phoenix does not restore their positions. Registering an extra toolhead axis through `GCODE_AXIS` disables recovery for that print. Unavailable auxiliary fan or chamber heater readings are skipped. Check these accessories before resuming. Phoenix reports **recovery off for this print** when recording is unsupported or fails; it does not cancel the print.
+Independent manual steppers can move during printing. Phoenix does not restore their positions. Unavailable auxiliary fan or chamber heater readings are skipped. Check these accessories before resuming. Phoenix reports **recovery off for this print** only on a printer it does not support, and it never cancels the print. If a checkpoint cannot be taken or saved, Phoenix keeps the earlier ones and tries again.
 
-Multi-extruder and multi-material setups, dual carriages, extra motion axes, runtime mesh offsets, active skew correction, active thermal Z adjustment and active bed tilt transforms are unsupported. Objects excluded during the print are excluded again after recovery, and the object list is restored so more objects can be excluded. Custom macro and accessory state is not automatically reconstructed. Recording skips firmware-retracted states.
+Printers with several extruders or dual carriages are unsupported. Extra axes added with `GCODE_AXIS`, shifted meshes (`BED_MESH_OFFSET`), active thermal Z adjustment and active bed tilt correction are recorded with a warning, because a restart can change them. Objects excluded during the print are excluded again after recovery, and the object list is restored so more objects can be excluded. Custom macro and accessory state is not automatically reconstructed. Recording skips firmware-retracted states.
 
 Z-hop is allowed, but an outage during a hop can leave physical Z different from the saved value. Likewise, queued movement may not have finished when power failed. Phoenix uses saved commanded positions, not a sensor measurement of the stopping point. Selecting an earlier record can repeat plastic; selecting a later one can skip it. Exact mid-line recovery is not available.
 
