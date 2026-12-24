@@ -17,7 +17,7 @@ class StartupIOTests(unittest.TestCase):
         self.printer.sd.from_sd = True
         entered, released = threading.Event(), threading.Event()
         trace, callbacks = [], []
-        identity, fsync, flush = core.file_identity, core.os.fsync, p.writer.flush
+        identity, fsync, flush = core.file_identity, core.os.fsync, p.writer.drain
 
         def hash_file(*args):
             trace.append(("hash", threading.current_thread().name))
@@ -45,7 +45,7 @@ class StartupIOTests(unittest.TestCase):
                 released.set()
 
         self.printer.reactor.on_wait = tick
-        with patch.object(core, "file_identity", hash_file), patch.object(core.os, "fsync", sync), patch.object(p.writer, "flush", drain):
+        with patch.object(core, "file_identity", hash_file), patch.object(core.os, "fsync", sync), patch.object(p.writer, "drain", drain):
             p.cmd_START(Command())
         self.assertTrue(callbacks)
         self.assertTrue(all(name == "phoenix-startup-io" for _, name in trace))

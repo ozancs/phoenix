@@ -13,7 +13,14 @@ import queue
 import threading
 import time
 
-SCHEMA = 1
+# Schema 1 (0.4.x) rewrites the whole job each time. Schema 2 continues it in a
+# log that 0.4.x would overlook, so older versions must refuse the file.
+SCHEMA = 2
+READABLE_SCHEMAS = (1, 2)
+# Records in a log before the job is written again as a whole.
+LOG_LIMIT = 240
+# Job entries that log lines leave out: fixed for the whole job, or large.
+GENERATION_ONLY = ("file", "config_hash", "motion_config", "objects", "checkpoints")
 
 
 def canonical(value):
@@ -50,6 +57,29 @@ def verify_file(identity, root, offset):
     return path
 
 
+def seal(value):
+    """One line of JSON behind its own checksum."""
+    data = canonical(value)
+    return hashlib.sha256(data).hexdigest().encode("ascii") + b" " + data
+
+
+def unseal(line):
+    checksum, _, data = line.partition(b" ")
+    if hashlib.sha256(data).hexdigest().encode("ascii") != checksum:
+        raise ValueError("Damaged record")
+    return json.loads(data.decode("utf-8"))
+
+
+def sync_directory(directory):
+    """Make a created, renamed or removed file name survive a power cut."""
+    if os.name == "posix":
+        descriptor = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 def atomic_write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,41 +89,78 @@ def atomic_write(path, data):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(str(temporary), str(path))
-    if os.name == "posix":
-        descriptor = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    sync_directory(path.parent)
+
+
+def without_tracks(point):
+    """Only the newest checkpoint needs its raw motion queue. Never edits the point."""
+    evidence = point.get("motion_evidence") or {}
+    if "tracks" not in evidence:
+        return point
+    evidence = {key: value for key, value in evidence.items() if key != "tracks"}
+    return dict(point, motion_evidence=dict(evidence, tracks_pruned=True))
 
 
 class Journal:
-    """Two checksummed generations. Recovery motion has a separate durable fence."""
+    """Two checksummed generations, each continued by a log of small records.
+
+    journal-N.json   the whole job, replaced atomically, the slots in turn
+    points-N.log     one sealed line per later checkpoint, appended and synced
+    mesh-<id>.json   a bed mesh, written once and referred to by its id
+
+    A line repeats every small entry of the job, so a lost line costs one
+    checkpoint and nothing else. A power cut can tear only the last line.
+    Recovery motion has a separate durable fence.
+    """
     def __init__(self, directory):
         self.directory = Path(directory).expanduser()
         self.sequence = 0
+        self.slot = 0
         self.fallback = False
+        self.stored_meshes = set()
+        self._forget_generation()
         self.load()
+
+    @classmethod
+    def replace_damaged(cls, directory):
+        """Set unreadable generations aside so that a new print can be recorded."""
+        for path in Path(directory).expanduser().glob("journal-?.json"):
+            os.replace(str(path), str(path.with_suffix(".damaged")))
+        return cls(directory)
 
     @property
     def fence(self):
         return self.directory / "recovery-in-progress.json"
 
+    def _generation(self, slot):
+        return self.directory / ("journal-%d.json" % slot)
+
+    def _log(self, slot):
+        return self.directory / ("points-%d.log" % slot)
+
+    def _mesh(self, mesh_id):
+        return self.directory / ("mesh-%s.json" % mesh_id)
+
+    def _forget_generation(self):
+        # The next write is a whole job: a log may end in a half-written line.
+        self.base, self.known_points, self.logged = None, set(), 0
+
     def load(self):
-        valid, invalid = [], 0
+        self._forget_generation()
+        valid, invalid = {}, 0
         for slot in (0, 1):
-            path = self.directory / ("journal-%d.json" % slot)
+            path = self._generation(slot)
             if not path.exists():
                 continue
             try:
                 envelope = json.loads(path.read_text(encoding="utf-8"))
                 body = envelope["body"]
-                if body["schema"] != SCHEMA or digest(body) != envelope["sha256"]:
+                if body["schema"] not in READABLE_SCHEMAS or digest(body) != envelope["sha256"]:
                     raise ValueError("Invalid journal checksum or version")
                 if (type(body.get("sequence")) is not int or body["sequence"] < 1
                         or not isinstance(body.get("payload"), dict)):
                     raise ValueError("Invalid journal generation or payload")
-                valid.append(body)
+                valid[slot] = body
             except (ValueError, KeyError, TypeError):
                 invalid += 1
         self.fallback = bool(invalid)
@@ -101,22 +168,109 @@ class Journal:
             if invalid:
                 raise ValueError("No valid Phoenix journal; preserve files for diagnosis")
             return None
-        latest = max(valid, key=lambda entry: entry["sequence"])
-        self.sequence = latest["sequence"]
-        return latest["payload"]
+        self.slot = max(valid, key=lambda slot: valid[slot]["sequence"])
+        self.sequence = valid[self.slot]["sequence"]
+        return self._load_meshes(self._replay(valid[self.slot]["payload"]))
 
-    def save(self, payload):
-        sequence = self.sequence + 1
-        body = {"schema": SCHEMA, "sequence": sequence, "payload": payload}
-        envelope = {"body": body, "sha256": digest(body)}
-        atomic_write(self.directory / ("journal-%d.json" % (sequence % 2)),
-                     canonical(envelope))
-        self.sequence = sequence
+    def _replay(self, job):
+        """Apply the log records written after this generation, from both logs.
+
+        When the newest generation is damaged, the older one plus both logs
+        still leads to the newest checkpoint.
+        """
+        records = []
+        for slot in (0, 1):
+            path = self._log(slot)
+            for line in path.read_bytes().splitlines() if path.exists() else ():
+                try:
+                    record = unseal(line)
+                except ValueError:
+                    continue
+                if record["state"]["id"] == job.get("id") and record["sequence"] > self.sequence:
+                    records.append(record)
+        if not records:
+            return job
+        records.sort(key=lambda record: record["sequence"])
+        points = {point["id"]: point for point in job["checkpoints"]}
+        for record in records:
+            points.update((point["id"], point) for point in record["points"])
+        newest = records[-1]
+        self.sequence = newest["sequence"]
+        kept = [points[key] for key in newest["order"] if key in points]
+        return dict(job, checkpoints=[without_tracks(p) for p in kept[:-1]] + kept[-1:], **newest["state"])
+
+    def _load_meshes(self, job):
+        if "mesh_ids" not in job:
+            return job
+        job, meshes = dict(job), {}
+        for mesh_id in job.pop("mesh_ids"):
+            try:
+                meshes[mesh_id] = unseal(self._mesh(mesh_id).read_bytes())
+            except (OSError, ValueError):
+                continue  # Checkpoints that need it report the missing mesh.
+        self.stored_meshes = set(meshes)
+        return dict(job, meshes=meshes)
+
+    def _store_meshes(self, job):
+        """Write meshes not yet on disk; the job itself keeps only their ids."""
+        if "meshes" not in job:
+            return job
+        for mesh_id, record in job["meshes"].items():
+            if mesh_id not in self.stored_meshes:
+                atomic_write(self._mesh(mesh_id), seal(record))
+                self.stored_meshes.add(mesh_id)
+        stored = {key: value for key, value in job.items() if key != "meshes"}
+        return dict(stored, mesh_ids=sorted(job["meshes"]))
+
+    def save(self, job):
+        """Write the whole job as the next generation."""
+        self._forget_generation()
+        stored = self._store_meshes(job)
+        slot, sequence = 1 - self.slot, self.sequence + 1
+        body = {"schema": SCHEMA, "sequence": sequence, "payload": stored}
+        atomic_write(self._generation(slot), canonical({"body": body, "sha256": digest(body)}))
+        self.slot, self.sequence, self.base = slot, sequence, stored
+        self.known_points = {point["id"] for point in job["checkpoints"]} if "id" in job else set()
+
+    def record(self, job):
+        """Save the newest state of a job: one appended line whenever that is enough."""
+        base = self.base
+        if (base is None or self.logged >= LOG_LIMIT or "id" not in job
+                or job["id"] != base.get("id") or job.get("objects") != base.get("objects")):
+            return self.save(job)
+        stored = self._store_meshes(job)
+        points = [point for point in job["checkpoints"] if point["id"] not in self.known_points]
+        line = seal({"sequence": self.sequence + 1, "points": points,
+                     "order": [point["id"] for point in job["checkpoints"]],
+                     "state": {key: value for key, value in stored.items() if key not in GENERATION_ONLY}})
+        try:
+            self._append(line)
+        except Exception:
+            self._forget_generation()
+            raise
+        self.sequence += 1
+        self.logged += 1
+        self.known_points = {point["id"] for point in job["checkpoints"]}
+
+    def _append(self, line):
+        # The first line replaces what an earlier generation left in this slot;
+        # until then those records are ignored by their sequence number.
+        path = self._log(self.slot)
+        with path.open("ab" if self.logged else "wb") as stream:
+            stream.write(line + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not self.logged:
+            sync_directory(self.directory)
 
     def terminal(self, phase):
         # Both slots become tombstones: a corrupt newest slot cannot resurrect a job.
         for _ in range(2):
             self.save({"phase": phase, "checkpoints": []})
+        for pattern in ("points-?.log", "mesh-*.json"):
+            for path in self.directory.glob(pattern):
+                path.unlink()
+        self.stored_meshes = set()
 
     def fence_motion(self):
         atomic_write(self.fence, canonical({"reason": "Recovery preparation moved axes"}))
@@ -124,44 +278,49 @@ class Journal:
     def clear_fence(self):
         if self.fence.exists():
             self.fence.unlink()
-            if os.name == "posix":
-                descriptor = os.open(str(self.directory), os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+            sync_directory(self.directory)
 
 
 class JournalWriter:
     """Coalesce pending samples; never fsync on the motion reactor's timer path."""
     def __init__(self, journal):
         self.journal = journal
-        self.error = None
+        self.error = None  # Why the newest write failed; None once one succeeds.
         self.pending = queue.Queue(maxsize=1)
         self.thread = threading.Thread(target=self._run, name="phoenix-journal", daemon=True)
         self.thread.start()
 
-    def submit(self, payload):
-        payload = copy.deepcopy(payload)
+    def submit(self, job):
+        """Queue the job as it is now. Costs the reactor one shallow copy.
+
+        The writer reads checkpoints, meshes and other entries while the print
+        goes on: replace an entry to change it, never edit it in place.
+        """
+        view = {key: copy.copy(value) for key, value in job.items()}
         try:
             self.pending.get_nowait()
             self.pending.task_done()
         except queue.Empty:
             pass
-        self.pending.put_nowait(payload)
+        self.pending.put_nowait(view)
 
     def _run(self):
         while True:
-            payload = self.pending.get()
+            job = self.pending.get()
             try:
-                self.journal.save(payload)
+                self.journal.record(job)
+                self.error = None
             except Exception as exc:
                 self.error = str(exc)
             finally:
                 self.pending.task_done()
 
-    def flush(self):
+    def drain(self):
+        """Wait until the writer is idle, whether or not its last write worked."""
         self.pending.join()
+
+    def flush(self):
+        self.drain()
         if self.error:
             raise ValueError("Phoenix storage failed: " + self.error)
 
@@ -224,13 +383,14 @@ def initialize_recording(writer, journal, path, root, metadata, settings, replac
         finally:
             timings[name + "_ms"] = round((time.monotonic()-start)*1000., 3)
 
+    measure("writer_drain", writer.drain)
+    writer.error = None
+    if replace:
+        measure("old_recovery_close", lambda: journal.terminal("replaced"))
     job = dict(metadata)
     job["file"] = measure("file_hash", lambda: file_identity(path, root))
     job["config_hash"] = measure("config_hash", lambda: digest(settings))
     job["motion_config"] = motion_settings(settings)
-    measure("writer_drain", writer.flush)
-    if replace:
-        measure("old_recovery_close", lambda: journal.terminal("replaced"))
     measure("journal_slot_1", lambda: journal.save(job))
     measure("journal_slot_2", lambda: journal.save(job))
     measure("fence_clear", journal.clear_fence)
@@ -481,14 +641,17 @@ def capture_motion_evidence(printer, eventtime, limit=32):
             records = []
             for i in range(count-1, -1, -1):
                 m = data[i]
-                records.append({"time": m.print_time, "duration": m.move_t,
-                                "velocity": m.start_v, "acceleration": m.accel,
-                                "start": [m.start_x, m.start_y, m.start_z],
-                                "direction": [m.x_r, m.y_r, m.z_r]})
+                phase = {"time": m.print_time, "duration": m.move_t,
+                         "velocity": m.start_v, "acceleration": m.accel,
+                         "start": [m.start_x, m.start_y, m.start_z],
+                         "direction": [m.x_r, m.y_r, m.z_r]}
+                # The journal refuses NaN and Infinity; drop the evidence, not the checkpoint.
+                if not math.isfinite(phase["time"] + phase["duration"] + phase["velocity"]
+                                     + phase["acceleration"] + sum(phase["start"] + phase["direction"])):
+                    raise ValueError("trajectory contains invalid numbers")
+                records.append(phase)
             tracks[name] = {"phases": records, "possibly_truncated": count == limit}
         result["tracks"] = tracks
-        # Round-trip ensures no NaN/Infinity or borrowed C storage enters journal.
-        canonical(result)
     except Exception as exc:
         result = {"schema": 1, "kind": "scheduled_not_measured", "stop_time_known": False,
                   "unavailable": type(exc).__name__ + ": " + str(exc)}
