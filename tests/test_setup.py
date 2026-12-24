@@ -27,11 +27,11 @@ class SetupTests(unittest.TestCase):
         backup = apply_changes(changes, originals, self.root / "backups")
         return backup, notes
 
-    def test_installs_include_force_hooks_and_updater_once(self):
+    def test_installs_include_hooks_and_updater_once(self):
         backup, _ = self.apply(origin=SSH_ORIGIN)
         tree = ConfigTree(self.config / "printer.cfg")
         self.assertIsNotNone(tree.one("phoenix"))
-        self.assertIsNotNone(tree.one("force_move"))
+        self.assertIsNone(tree.one("force_move"))
         macro = (self.config / "macros.cfg").read_text()
         self.assertLess(macro.index("M109 S210"), macro.index("PHOENIX_START"))
         self.assertLess(macro.index("PHOENIX_END"), macro.index("M104 S0"))
@@ -58,11 +58,11 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("PHOENIX_END", path.read_text())
         self.assertIn("PHOENIX_END", (self.config / "macros.cfg").read_text())
 
-    def test_existing_force_option_merged_in_included_file(self):
+    def test_existing_force_move_choice_is_left_alone(self):
         path = self.config / "macros.cfg"
-        path.write_text(path.read_text() + "\n[force_move]\nenable_force_move: False # keep this comment\n")
+        path.write_text(path.read_text() + "\n[force_move]\nenable_force_move: False\n")
         self.apply()
-        self.assertIn("enable_force_move: True # keep this comment", path.read_text())
+        self.assertIn("[force_move]\nenable_force_move: False\n", path.read_text())
         self.assertEqual(len(ConfigTree(self.config / "printer.cfg").sections("force_move")), 1)
 
     def test_existing_unincluded_phoenix_preserved(self):
@@ -84,11 +84,10 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(path.read_text().endswith(tail))
         self.assertLess(path.read_text().index("[include phoenix.cfg]"), path.read_text().index(AUTOSAVE))
 
-    def test_duplicate_force_sections_refuse_all_writes(self):
-        path = self.config / "printer.cfg"
-        path.write_text(path.read_text() + "[force_move]\nenable_force_move: True\n")
-        macros = self.config / "macros.cfg"
-        macros.write_text(macros.read_text() + "[force_move]\nenable_force_move: True\n")
+    def test_duplicate_phoenix_sections_refuse_all_writes(self):
+        for name in ("printer.cfg", "macros.cfg"):
+            path = self.config / name
+            path.write_text(path.read_text() + "[phoenix]\npark_x: 10\n")
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             plan_config(self.config)
         self.assertFalse((self.config / "phoenix.cfg").exists())

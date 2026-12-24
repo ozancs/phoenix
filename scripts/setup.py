@@ -175,13 +175,6 @@ def plan_config(config_dir, repo=ROOT, origin=HTTPS_ORIGIN, start_macro=None, en
             tree.append(tree.main, "[include phoenix.cfg]")
         if not tree.one("phoenix"):
             raise ValueError("Phoenix section could not be installed")
-    if tree.one("force_move"):
-        tree.set_option("force_move", "enable_force_move", "True")
-    else:
-        tree.append(phoenix if phoenix in tree.text else tree.main, "[force_move]\nenable_force_move: True")
-    for text in tree.text.values():
-        if re.search(r"#\*#\s*\[force_move\]", text.partition(AUTOSAVE)[2]):
-            raise ValueError("Autosaved [force_move] requires manual review; no changes applied")
     for command, chosen, candidates, first in (
             ("PHOENIX_START", start_macro, ("PRINT_START", "START_PRINT"), False),
             ("PHOENIX_END", end_macro, ("PRINT_END", "END_PRINT"), True)):

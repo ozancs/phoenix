@@ -4,6 +4,7 @@ Copyright (C) 2026 Phoenix for Klipper contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 import copy
+import inspect
 import json
 import logging
 import math
@@ -1148,8 +1149,6 @@ class Phoenix:
                 raise ValueError("Manual stepper linked to GCODE_AXIS: " + name)
         if len(self.toolhead.get_position()) != 4:
             raise ValueError("Additional toolhead axes cannot be restored")
-        if not settings.get("force_move", {}).get("enable_force_move", False):
-            raise ValueError("Enable [force_move] enable_force_move: True for explicit recovery")
 
     def cmd_START(self, gcmd):
         if not self.vsd.is_cmd_from_sd() or not self.vsd.file_path():
@@ -1562,6 +1561,14 @@ class Phoenix:
             raise ValueError("XY homing lowered Z")
         return z
 
+    def _set_position(self, xyz):
+        """What SET_KINEMATIC_POSITION does, without needing [force_move]. Nothing moves."""
+        self.toolhead.get_last_move_time()
+        position = list(xyz) + list(self.toolhead.get_position())[3:]
+        axes = inspect.signature(self.toolhead.set_position).parameters["homing_axes"].default
+        # Klipper before 2025 names the axes by number.
+        self.toolhead.set_position(position, homing_axes="xyz" if isinstance(axes, str) else (0, 1, 2))
+
     def _move_machine(self, xyz, speed):
         if self.phase == "blocked":
             raise ValueError(self.error)
@@ -1601,7 +1608,7 @@ class Phoenix:
             self.phase = "preparing"
             self._event("preparing")
             xyz = self.plan["assumed"]
-            self.gcode.run_script_from_command("SET_KINEMATIC_POSITION X=%.9f Y=%.9f Z=%.9f" % tuple(xyz))
+            self._set_position(xyz)
             self._move_machine(self.plan["lift"], self.z_speed)
             if home_mode != "off":
                 before = self._z_frame()

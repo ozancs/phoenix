@@ -78,9 +78,6 @@ class GCode:
         params = dict(part.split("=", 1) for part in script.split()[1:] if "=" in part)
         if command == "SAVE_GCODE_STATE":
             self.printer.move.saved_states[params["NAME"]] = copy.deepcopy(self.printer.move.state)
-        elif command == "SET_KINEMATIC_POSITION":
-            self.printer.toolhead.position[:3] = [float(params[a]) for a in "XYZ"]
-            self.printer.toolhead.homed_axes = "xyz"
         elif command == "RESTORE_GCODE_STATE":
             self.printer.move.restored = copy.deepcopy(self.printer.move.saved_states[params["NAME"]])
         if self.on_command:
@@ -106,11 +103,19 @@ class Move:
 class Toolhead:
     def __init__(self):
         self.position = [0., 0., 0., 0.]
-        self.moves = []
+        self.moves, self.set_positions = [], []
         self.homed_axes = "xyz"
 
     def get_position(self):
         return list(self.position)
+
+    def get_last_move_time(self):
+        return 0.
+
+    def set_position(self, newpos, homing_axes=""):
+        self.position[:3] = newpos[:3]
+        self.homed_axes = homing_axes
+        self.set_positions.append(list(newpos))
 
     def get_status(self, *args):
         return {"axis_minimum": [0., 0., 0.], "axis_maximum": [250., 250., 250.],
@@ -200,8 +205,7 @@ class Printer:
         self.reactor = TestReactor()
         self.move, self.toolhead, self.sd = Move(), Toolhead(), SD(root)
         self.gcode = GCode(self)
-        self.settings = {"printer": {"kinematics": "corexy"},
-                         "force_move": {"enable_force_move": True}}
+        self.settings = {"printer": {"kinematics": "corexy"}}
         self.stats = {"state": "standby"}
         self.objects = {
             "gcode": self.gcode, "gcode_move": self.move, "toolhead": self.toolhead,
@@ -437,11 +441,17 @@ class AdapterTests(unittest.TestCase):
     def test_prepare_homes_xy_by_default_after_lift(self):
         p = self.interrupted()
         p.cmd_PREPARE(Command())
-        commands = self.printer.gcode.commands
-        self.assertIn("G28 X Y", commands)
-        self.assertLess(commands.index(next(c for c in commands if c.startswith("SET_KINEMATIC_POSITION"))),
-                        commands.index("G28 X Y"))
+        # The position is set without any G-code command, so [force_move] is not needed.
+        self.assertEqual(self.printer.toolhead.set_positions, [[130., 100., 20.6, 0.]])
+        self.assertEqual(self.printer.gcode.commands, ["G28 X Y"])
         self.assertEqual(p.get_status(0)["home_xy"], "g28")
+
+    def test_position_is_set_on_klipper_that_numbers_the_axes(self):
+        toolhead, axes = self.printer.toolhead, []
+        toolhead.set_position = lambda newpos, homing_axes=(): axes.append((newpos, homing_axes))
+        toolhead.position = [0., 0., 0., 7.]
+        self.phoenix._set_position([1., 2., 3.])
+        self.assertEqual(axes, [([1., 2., 3., 7.], (0, 1, 2))])
 
     def test_homing_override_needs_a_choice_before_motion(self):
         self.printer.settings["homing_override"] = {"gcode": "G28"}
@@ -451,7 +461,7 @@ class AdapterTests(unittest.TestCase):
             p.cmd_PREPARE(Command())
         self.assertEqual(self.printer.toolhead.moves, [])
         self.assertEqual(p.phase, "detected")
-        self.assertFalse(any(c.startswith("SET_KINEMATIC_POSITION") for c in self.printer.gcode.commands))
+        self.assertEqual(self.printer.toolhead.set_positions, [])
         # One choice, kept in the setup profile: no config edit, no restart, no motion.
         with self.assertRaises(Exception):
             p.cmd_HOME_XY(Command(MODE="G28"))
