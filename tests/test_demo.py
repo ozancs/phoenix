@@ -187,7 +187,7 @@ class DemoTests(unittest.TestCase):
         def homing(script):
             self.assertEqual(script, "G28 X Y")
             self.assertEqual(self.printer.toolhead.position[:3], self.phoenix.demo["plan"]["lift"])
-            self.phoenix._homing_begin(SimpleNamespace(get_axes=lambda: [0, 1]), [])
+            self.printer.home([0, 1])
             self.printer.toolhead.position[:2] = [0., 0.]
         self.printer.gcode.on_command = homing
         self.checks()
@@ -254,8 +254,7 @@ class DemoTests(unittest.TestCase):
     def test_z_homing_during_demo_homing_blocks_return(self):
         self.start()
         self.checks()
-        self.printer.gcode.on_command = lambda _: self.phoenix._homing_begin(
-            SimpleNamespace(get_axes=lambda: [2]), [])
+        self.printer.gcode.on_command = lambda _: self.printer.home([2])
         with self.assertRaisesRegex(ValueError, "must not home Z"):
             self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1))
         self.assertEqual(self.phoenix.demo["phase"], "blocked")

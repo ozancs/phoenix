@@ -88,7 +88,7 @@ class PrintIsolationTests(unittest.TestCase):
         p = self.interrupted()
         self.lift()
         self.printer.sd.from_sd = True
-        p._homing_begin(SimpleNamespace(get_axes=lambda: [0, 1, 2]), [])
+        self.printer.home([0, 1, 2])
         self.assertEqual(p.phase, "idle")
         self.assertEqual(p.journal.load()["phase"], "discarded")
         self.assertTrue(self.start().active)

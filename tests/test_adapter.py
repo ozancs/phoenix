@@ -62,6 +62,8 @@ class GCode:
         self.on_command = self.fails_on = None
 
     def register_command(self, name, handler, **kwargs):
+        if handler is None:
+            return self.handlers.pop(name, None)
         self.handlers[name] = handler
 
     def create_gcode_command(self, name, line, params):
@@ -301,6 +303,16 @@ class Printer:
             "fan": SimpleNamespace(get_status=lambda t: {"speed": .4}),
             "gcode_macro": SimpleNamespace(load_template=self.load_template),
         }
+        self.forget_guards()
+
+    def forget_guards(self):
+        """Phoenix wraps these when it starts; a new Klipper process has new ones."""
+        self.toolhead.kinematics = Kinematics()
+        self.gcode.handlers["G28"] = lambda gcmd: self.home([
+            index for index, axis in enumerate("XYZ") if axis in gcmd.params] or [0, 1, 2])
+
+    def home(self, axes):
+        self.toolhead.kinematics.home(SimpleNamespace(get_axes=lambda: axes))
 
     def get_reactor(self):
         return self.reactor
@@ -391,6 +403,7 @@ class AdapterTests(unittest.TestCase):
         """Klipper restarts and finds what is on disk."""
         self.phoenix.writer.drain()
         self.printer.restart()
+        self.printer.forget_guards()
         self.printer.reactor.timers.clear()
         self.phoenix = Phoenix(self.config)
         self.phoenix._ready()
@@ -639,7 +652,7 @@ class AdapterTests(unittest.TestCase):
                 self.assertFalse(p.active)
                 self.assertEqual(p.phase, "blocked")
                 self.assertIn("recovery off for this print", p.error)
-                p._homing_begin(SimpleNamespace(get_axes=lambda: [0, 1, 2]), [])
+                self.printer.home([0, 1, 2])
                 self.assertEqual(p.journal.load()["id"], "job1")
                 if value:
                     p.cmd_END(Command())

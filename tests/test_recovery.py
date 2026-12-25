@@ -632,7 +632,7 @@ class HardStopTests(RecoveryCase):
 
         def homes_z():
             try:
-                self.phoenix._homing_begin(SimpleNamespace(get_axes=lambda: [2]), [])
+                self.printer.home([2])
             finally:
                 self.phoenix._motor_off()  # What Klipper's G28 does after an error.
         for homing, code, text in ((lowered, "z_changed", "changed Z"), (unhomed, "z_changed", "cleared"),
@@ -922,10 +922,36 @@ class RestartTests(RecoveryCase):
 
     def test_z_homing_by_the_user_is_stopped_without_ending_the_recovery(self):
         self.offered()
-        self.phoenix._homing_begin(SimpleNamespace(get_axes=lambda: [2]), [])  # Before the lift: allowed.
+        self.printer.home([2])  # Before the lift: allowed.
         self.lift()
         with self.assertRaisesRegex(ValueError, "Z homing is not allowed"):
-            self.phoenix._homing_begin(SimpleNamespace(get_axes=lambda: [2]), [])
+            self.printer.home([2])
+        self.assertIsNone(self.r["blocker"])
+
+    def test_g28_with_z_is_refused_before_klipper_acts_on_it(self):
+        self.offered()
+        self.lift()
+        g28, homed = self.printer.gcode.handlers["G28"], self.printer.toolhead.kinematics.home
+        self.assertIsNotNone(homed)
+        real = []
+        for params in ({}, {"Z": "0"}, {"X": "0", "Z": "0"}):
+            with self.assertRaisesRegex(CommandError, "Z homing is not allowed"):
+                g28(Command(**params))
+        self.phoenix._homing_begin = real.append  # Only X and Y: Klipper may go on.
+        g28(Command(X="0"))
+        self.assertEqual((real, self.r["stage"], self.r["blocker"]), ([[0]], "parked", None))
+
+    def test_probing_during_the_recovery_is_refused_before_it_moves(self):
+        def probe(stepper):
+            endstop = SimpleNamespace(get_steppers=lambda: [SimpleNamespace(get_name=lambda: stepper)])
+            self.phoenix._homing_move_begin(SimpleNamespace(get_mcu_endstops=lambda: [endstop]))
+        self.offered()
+        probe("stepper_z")  # Before the lift: allowed, like Z homing.
+        self.lift()
+        probe("stepper_x")
+        for stepper in ("stepper_z", "stepper_z1"):
+            with self.assertRaisesRegex(CommandError, "not allowed"):
+                probe(stepper)
         self.assertIsNone(self.r["blocker"])
 
     def test_error_after_the_way_down_lifts_the_nozzle_off_the_part(self):

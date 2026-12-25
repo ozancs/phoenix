@@ -135,7 +135,7 @@ class Phoenix:
         self.printer.register_event_handler("klippy:ready", self._ready)
         self.printer.register_event_handler("klippy:shutdown", self._shutdown)
         self.printer.register_event_handler("stepper_enable:motor_off", self._motor_off)
-        self.printer.register_event_handler("homing:home_rails_begin", self._homing_begin)
+        self.printer.register_event_handler("homing:homing_move_begin", self._homing_move_begin)
 
     @property
     def phase(self):
@@ -203,6 +203,7 @@ class Phoenix:
         self.configfile = self.printer.lookup_object("configfile")
         self.ready = True
         self._load_setup_profile()
+        self._guard_homing()
         try:
             self.journal = Journal(self.directory)
             job = self.journal.load()
@@ -262,17 +263,46 @@ class Phoenix:
         if self._recovering():
             self.recovery.motors_off()
 
-    def _homing_begin(self, homing_state, rails):
+    def _guard_homing(self):
+        """See every homing before anything moves.
+
+        Klipper announces the homing of a Z probe only after it has rewritten the
+        Z position, so the kinematics are watched. G28 is as well: an error from
+        there would switch the motors off, and a gantry could sink onto the part.
+        """
+        kinematics = self.toolhead.get_kinematics()
+        home, g28 = kinematics.home, self.gcode.register_command("G28", None)
+
+        def guarded_home(homing_state):
+            self._homing_begin(homing_state.get_axes())
+            home(homing_state)
+
+        def guarded_g28(gcmd):
+            axes = [axis for axis in "XYZ" if gcmd.get(axis, None) is not None]
+            if self._recovering() and not self.recovery.busy and (not axes or "Z" in axes):
+                self._homing_begin([2])
+            g28(gcmd)
+        kinematics.home = guarded_home
+        if g28 is not None:
+            self.gcode.register_command("G28", guarded_g28)
+
+    def _homing_move_begin(self, homing_move):
+        """Probing lowers the nozzle like homing does."""
+        if any(stepper.get_name().startswith("stepper_z")
+               for endstop in homing_move.get_mcu_endstops() for stepper in endstop.get_steppers()):
+            self._homing_begin([2])
+
+    def _homing_begin(self, axes):
         if self._normal_print_event():
             return
         if self.demo["phase"] == "homing":
-            if 2 in homing_state.get_axes():
+            if 2 in axes:
                 self.demo.update(phase="blocked", error="Demo recovery must not home Z.")
                 raise self.gcode.error(self.demo["error"])
         elif self.demo["phase"] not in ("off", "ready", "complete"):
             self.demo.update(phase="blocked", error="Homing changed the demo position. Exit and start again.")
         if self._recovering():
-            self.recovery.homing_begins(homing_state.get_axes())
+            self.recovery.homing_begins(axes)
 
     def _startup_risks(self):
         risks = []
