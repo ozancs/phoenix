@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 import test_adapter
-from test_adapter import Command
+from test_adapter import Command, CommandError
 from klippy.extras.phoenix_core import demo_plan
 
 
@@ -42,6 +42,29 @@ class DemoTests(unittest.TestCase):
         self.assertFalse(any("DEMO_START BED_CLEAR" in line for line in self.printer.gcode.lines))
         with self.assertRaisesRegex(ValueError, "Home the printer"):
             self.phoenix.cmd_DEMO_START(Command(BED_CLEAR=1, CONFIRM=1))
+        self.assertEqual(self.printer.toolhead.moves, [])
+
+    def test_unhomed_printer_opens_the_demo_wherever_its_position_reads(self):
+        self.cold()
+        toolhead = self.printer.toolhead
+        toolhead.homed_axes, toolhead.position = "", [0., 0., -5., 0.]
+        self.printer.gcode.handlers["PHOENIX_DEMO"](Command())
+        self.assertEqual(self.phoenix.get_status(0)["demo"]["home_modes"], ["keep", "xy"])
+        # Homed with the normal controls, then started without opening the demo again.
+        toolhead.homed_axes, toolhead.position = "xyz", [0., 0., 5., 0.]
+        self.phoenix.cmd_DEMO_START(Command(BED_CLEAR=1, CONFIRM=1))
+        self.checks()
+        self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1))
+        self.assertEqual(self.printer.gcode.commands, ["G28 X Y"])
+
+    def test_an_error_never_leaves_a_command_as_anything_but_a_command_error(self):
+        self.cold()
+        self.phoenix.park = [999., 1.]
+        for command in ("PHOENIX_DEMO", "_PHOENIX_DEMO_START"):
+            with self.subTest(command=command), self.assertLogs(level="ERROR"):
+                with self.assertRaisesRegex(CommandError, "outside travel limits"):
+                    self.phoenix.demo = {"phase": "ready" if command.startswith("_") else "off", "checks": {}}
+                    self.printer.gcode.handlers[command](Command(BED_CLEAR=1, CONFIRM=1))
         self.assertEqual(self.printer.toolhead.moves, [])
 
     def test_hot_targets_and_real_recovery_block_demo(self):

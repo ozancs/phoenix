@@ -12,6 +12,10 @@ from klippy.extras.phoenix_core import digest, file_identity, motion_settings
 from test_core import snapshot
 
 
+class CommandError(ValueError):
+    """The only exception that Klipper takes from a command without shutting down."""
+
+
 class Command:
     def __init__(self, **params):
         self.params, self.messages = params, []
@@ -28,8 +32,7 @@ class Command:
     def get_float(self, key, default=None, **kwargs):
         return float(self.params.get(key, default))
 
-    def error(self, value):
-        return ValueError(value)
+    error = CommandError
 
     def respond_info(self, message):
         self.messages.append(message)
@@ -69,8 +72,7 @@ class GCode:
 
     respond_info = respond_raw
 
-    def error(self, message):
-        return ValueError(message)
+    error = CommandError
 
     def get_mutex(self):
         return self.mutex
@@ -260,6 +262,8 @@ class Heaters:
 
 
 class Printer:
+    command_error = CommandError
+
     def __init__(self, root):
         self.reactor = TestReactor()
         self.move, self.toolhead, self.sd = Move(), Toolhead(), SD(root)

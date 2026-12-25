@@ -79,10 +79,11 @@ def recovery_screen(recovery, view, notice, selectable):
 def _offer(recovery):
     point = recovery.point
     lines = [text("An interrupted print was found. Recover it?"),
-             text(recovery.job.get("file", {}).get("relative_path", "unknown file")),
-             text("Height reached: %.2f mm. Last record: %s." % (
-                 point["machine_position"][2] if point["layer_z"] is None else point["layer_z"],
-                 time.strftime("%Y-%m-%d %H:%M", time.localtime(point["saved_at"]))))]
+             text(recovery.job.get("file", {}).get("relative_path", "unknown file"))]
+    if point is not None:
+        lines.append(text("Height reached: %.2f mm. Last record: %s." % (
+            point["machine_position"][2] if point["layer_z"] is None else point["layer_z"],
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(point["saved_at"])))))
     lines += [text(warning) for warning in recovery.warnings.values()]
     lines.append(button("Guided: one button per step", "PHOENIX_RECOVER MODE=GUIDED REFRESH=1", "primary"))
     if recovery.autopilot_reason() is None:

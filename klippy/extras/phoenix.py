@@ -175,9 +175,13 @@ class Phoenix:
             try:
                 handler(gcmd)
             except Exception as exc:
-                if not printing:
+                if printing:
+                    self._warn_optional(name, exc)
+                elif isinstance(exc, self.printer.command_error):
                     raise
-                self._warn_optional(name, exc)
+                else:  # Klipper shuts down on any other kind of exception.
+                    logging.exception("%s failed", name)
+                    raise gcmd.error("Phoenix: %s" % exc)
         self.gcode.register_command(name, dispatch, desc=description)
 
     def _recovery_command(self, handler):
@@ -567,25 +571,26 @@ class Phoenix:
 
     def cmd_DEMO(self, gcmd):
         self._demo_guard(gcmd, cold=False)
+        homed = all(axis in self.toolhead.get_status(self.reactor.monotonic())["homed_axes"] for axis in "xyz")
+        # Without a position there is no route yet, and the limits need not hold.
+        plan = self._demo_plan() if homed and self.demo["phase"] in ("off", "ready") else None
         if self.demo["phase"] == "off":
-            route, _ = self.homing.choose(self._demo_plan()["lift"] + [0.])
-            self.demo = {"phase": "ready", "checks": {"position_ok": False, "path_clear": False}, "error": None,
-                         "home_route": route}
+            self.demo = {"phase": "ready", "checks": {"position_ok": False, "path_clear": False}, "error": None}
+        if plan:
+            self.demo["home_route"] = self._demo_home_route(plan)
         send = lambda line: self.gcode.respond_raw("// action:prompt_" + line)
         send("begin Phoenix demo - no real print")
         stage = self.demo["phase"]
         if stage == "ready":
             send("text Remove all prints from the bed. This demo moves XYZ but never heats, extrudes or resumes a file.")
-            homed = self.toolhead.get_status(self.reactor.monotonic())["homed_axes"]
             if not self._demo_heaters_off():
                 send("text Turn off heater targets using the printer controls. The demo never changes your heater settings.")
                 send("button Heater targets are off - recheck|PHOENIX_DEMO|primary")
-            elif not all(axis in homed for axis in "xyz"):
+            elif not homed:
                 send("text First home with the printer's normal controls, then turn any heater targets off and recheck here.")
                 send("text Demo does not run your homing macros because they may enable heaters.")
                 send("button I homed the printer - recheck|PHOENIX_DEMO|primary")
             else:
-                plan = self._demo_plan()
                 send("text Example interruption point: X=%.1f Y=%.1f Z=%.1f" % tuple(plan["origin"]))
                 send("text %s park: X=%.1f Y=%.1f" % (
                     "Saved" if self.profile_ready else "Example (finish setup to use your own)", *plan["park"][:2]))
@@ -626,7 +631,7 @@ class Phoenix:
             raise gcmd.error("Confirm the bed and travel path are empty before starting the demo.")
         self.toolhead.wait_moves()
         plan = self._demo_plan()
-        self.demo.update(phase="positioning", plan=plan)
+        self.demo.update(phase="positioning", plan=plan, home_route=self._demo_home_route(plan))
         self.busy = True
         try:
             self._demo_progress("positioning", "Moving to the example interruption point. Heaters remain off.")
@@ -635,11 +640,7 @@ class Phoenix:
             self._demo_move(plan["origin"], self.z_speed)
             self.demo["phase"] = "interrupted"
         except Exception as exc:
-            self.demo.update(phase="blocked", error=str(exc))
-            self.gcode.respond_raw("// action:prompt_begin Phoenix demo stopped")
-            self.gcode.respond_raw("// action:prompt_text " + str(exc))
-            self.gcode.respond_raw("// action:prompt_footer_button Finish demo|_PHOENIX_DEMO_EXIT|secondary")
-            self.gcode.respond_raw("// action:prompt_show")
+            self._demo_stopped(exc)
             raise gcmd.error(str(exc))
         finally:
             self.busy = False
@@ -651,6 +652,15 @@ class Phoenix:
         self._move_machine(position, speed)
         if self.demo["phase"] == "blocked":
             raise ValueError(self.demo["error"])
+
+    def _demo_home_route(self, plan):
+        return self.homing.choose(plan["lift"] + [0.])[0]
+
+    def _demo_stopped(self, exc):
+        self.demo.update(phase="blocked", error=str(exc))
+        for line in ("begin Phoenix demo stopped", "text " + str(exc),
+                     "footer_button Finish demo|_PHOENIX_DEMO_EXIT|secondary", "show"):
+            self.gcode.respond_raw("// action:prompt_" + line)
 
     def cmd_DEMO_CHECK(self, gcmd):
         self._demo_guard(gcmd, homed=True)
@@ -725,11 +735,7 @@ class Phoenix:
             self._demo_move(plan["origin"], self.z_speed)
             self.demo.update(phase="complete", message="Demo complete. Returned to the same XYZ; printing would resume here.")
         except Exception as exc:
-            self.demo.update(phase="blocked", error=str(exc))
-            self.gcode.respond_raw("// action:prompt_begin Phoenix demo stopped")
-            self.gcode.respond_raw("// action:prompt_text " + str(exc))
-            self.gcode.respond_raw("// action:prompt_footer_button Finish demo|_PHOENIX_DEMO_EXIT|secondary")
-            self.gcode.respond_raw("// action:prompt_show")
+            self._demo_stopped(exc)
             raise gcmd.error(str(exc))
         finally:
             if fan_changed:
@@ -1282,8 +1288,7 @@ class Phoenix:
                     "selectable": self.selectable(points[-1], p)}
                    for index, p in enumerate(reversed(points))]
         demo = copy.deepcopy(self.demo)
-        demo["home_xy_available"] = (self.homing.mode != "off" if demo["phase"] == "off"
-                                     else bool(demo.pop("home_route", None)))
+        demo["home_xy_available"] = bool(demo.pop("home_route", self.homing.mode != "off"))
         demo["home_modes"] = ["keep", "xy"] if demo["home_xy_available"] else ["keep"]
         demo["park_source"] = "saved_profile" if self.profile_ready else "example"
         demo["homed_axes"] = self.toolhead.get_status(eventtime).get("homed_axes", "")
@@ -1471,6 +1476,13 @@ class Phoenix:
         self.gcode.respond_raw("// action:prompt_end")
 
     def _show_recovery_prompt(self, notice=None, view=""):
+        """Also called from timers and after errors, where an exception would end in a shutdown."""
+        try:
+            self._send_recovery_prompt(notice, view)
+        except Exception:
+            logging.exception("Phoenix pop-up failed")
+
+    def _send_recovery_prompt(self, notice, view):
         # Standard action:prompt protocol; no separate web server or UI dependency.
         self.prompt_open = self._recovering()
         if self.prompt_open:

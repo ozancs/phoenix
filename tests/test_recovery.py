@@ -8,7 +8,7 @@ from klippy.extras.phoenix_core import HardStop, Journal
 import klippy.extras.phoenix_core as core
 import klippy.extras.phoenix_recovery as recovery
 import test_adapter
-from test_adapter import Command, Heater
+from test_adapter import Command, CommandError, Heater
 from test_core import snapshot
 
 
@@ -1162,6 +1162,26 @@ class PromptTests(RecoveryCase):
         self.press("Yes")
         self.send("PROMPT")
         self.assertTrue(any("No interrupted print" in line for line in self.screen()))
+
+    def test_record_without_a_checkpoint_has_a_screen_before_it_is_inspected(self):
+        p = self.saved_job()
+        p.job["checkpoints"] = []
+        p._offer_recovery("unclean_shutdown")
+        self.assertFalse(self.r["blocker"])
+        self.send("PROMPT")
+        self.assertTrue(any("An interrupted print was found" in line for line in self.screen()))
+        self.refused("before Phoenix saved a recovery point", "RECOVER", MODE="AUTO", CONFIRM=1, REFRESH=1)
+        self.assertTrue(any("cannot be continued" in line for line in self.screen()))
+
+    def test_pop_up_that_fails_is_only_logged(self):
+        self.offered()
+        with patch("klippy.extras.phoenix.recovery_screen", side_effect=KeyError("layer_z")), \
+                self.assertLogs(level="ERROR"):
+            self.send("PROMPT")
+            self.send("RECOVER", MODE="GUIDED", REFRESH=1)
+            with self.assertRaisesRegex(CommandError, "two checks"):
+                self.send("LIFT", REFRESH=1)
+        self.assertEqual(self.r["stage"], "checks")
 
     def test_status_is_plain_json_at_every_stage(self):
         p = self.offered()
