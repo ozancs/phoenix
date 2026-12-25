@@ -6,7 +6,7 @@ Phoenix helps you continue an interrupted Klipper print after a power cut or res
 
 Use the guided recovery screens in [Voyager](https://github.com/ozancs/voyager-ui), or follow the prompts in Mainsail and Fluidd. After a one-time setup, Phoenix records automatically. You decide whether an interrupted print is worth recovering—and when to continue.
 
-![How Phoenix works: record, interrupt, inspect, park and clean, then resume](docs/images/recovery-flow.svg)
+![How Phoenix works: record, interrupt, choose Guided or Auto pilot, lift and home, then heat and continue](docs/images/recovery-flow.svg)
 
 In Guided you confirm that the part is still attached, then press one button each to lift and home, heat, prime and continue. Auto pilot does the same steps by itself, without priming, and counts down before it prints. Phoenix never homes Z during recovery and never starts moving or heating just because the printer has restarted.
 
@@ -14,7 +14,7 @@ In Guided you confirm that the part is still attached, then press one button eac
 
 **Voyager** opens a guided recovery window when an interrupted print is found:
 
-![Voyager print recovery window: interrupted print, resume point, checklist, lift and park, clean and prime, resume](docs/images/voyager-recovery.gif)
+![Voyager print recovery window: choose Guided or Auto pilot, two checks, lift and home, heat, prime, start printing](docs/images/voyager-recovery.gif)
 
 <sub>Voyager demo with example data. This window is part of Voyager; other interfaces do not show it.</sub>
 
