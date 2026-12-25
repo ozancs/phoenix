@@ -20,7 +20,7 @@ READABLE_SCHEMAS = (1, 2)
 # Records in a log before the job is written again as a whole.
 LOG_LIMIT = 240
 # Job entries that log lines leave out: fixed for the whole job, or large.
-GENERATION_ONLY = ("file", "config_hash", "motion_config", "objects", "checkpoints")
+GENERATION_ONLY = ("file", "motion_config", "objects", "checkpoints")
 
 
 class HardStop(ValueError):

@@ -63,7 +63,8 @@ def recovery_screen(recovery, view, notice, selectable):
                 button("Back", "PHOENIX_PROMPT")]
     if view == "points" and can["recover"]:
         return _points(recovery, selectable)
-    lines = [text("Error: " + notice)] if notice else []
+    error = notice or recovery.error
+    lines = [text("Error: " + error)] if error else []
     if recovery.blocker:
         lines += [text("This print cannot be continued."), text(recovery.blocker["text"])]
     elif recovery.stage == "offer":

@@ -1141,6 +1141,18 @@ class PromptTests(RecoveryCase):
         self.refused("Phoenix 0.5.0: Confirm the two checks", "LIFT", REFRESH=1)
         self.assertTrue(any(line.startswith("text Error: Confirm the two checks") for line in self.screen()))
 
+    def test_error_of_a_step_that_ran_by_itself_is_shown(self):
+        self.offered(slow=True)
+        self.send("PROMPT")
+        self.warm("extruder", 150.)
+        self.lift()
+        self.send("HEAT")
+        self.printer.objects["heater_bed"].target = 0.
+        self.tick()
+        self.assertTrue(any(line.startswith("text Error: The target of heater_bed") for line in self.screen()))
+        self.press("Heat")
+        self.assertFalse(any("Error" in line for line in self.screen()))
+
     def test_blocked_and_idle_screens(self):
         p = self.offered()
         p.recovery.stop = HardStop("z_changed", "XY homing lowered Z.")
