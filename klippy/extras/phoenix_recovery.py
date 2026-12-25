@@ -49,6 +49,9 @@ WARM_ENOUGH = 2.  # A heater this close below its goal (degrees C) counts as rea
 EXTRA_HEATER_LIMIT = 600.  # A chamber may never get there; do not wait forever.
 RECHECK_FILE = 10.  # Seconds between looks at a file that is missing or changed.
 PRIME_LIMIT = 50.  # mm
+POSITION_LOST = ("An older Phoenix version was moving the head when Klipper stopped, so its X and Y position is "
+                 "unknown, and X and Y cannot be homed. Allow homing with home_xy: True in [phoenix] or "
+                 "PHOENIX_HOME_XY MODE=G28 CONFIRM=1, or discard this recovery.")
 
 
 class Recovery:
@@ -426,7 +429,7 @@ class Recovery:
     def _find_position_warnings(self, plan):
         found = {}
         source, left_in = plan["position_source"], (self.job.get("recovery") or {}).get("stage")
-        self.route, reason = self.phoenix.homing.choose(plan["lift"] + [0.])
+        reason = self._choose_homing(plan["lift"] + [0.])
         if self.route is None:
             found["xy_not_homed"] = reason
             if left_in in ("lifted", "homed", "returning") and source["x"] != "live":
@@ -442,6 +445,13 @@ class Recovery:
                                  "gantry or the bed sank meanwhile, the print continues too low or too "
                                  "high.")
         return found
+
+    def _choose_homing(self, lifted):
+        """Decide how X and Y are homed. Returns the reason when they are not."""
+        self.route, reason = self.phoenix.homing.choose(lifted)
+        if self.route is None and self.job.get("xy_lost"):
+            raise HardStop("position_lost", POSITION_LOST)
+        return reason
 
     # ---- the timer ----
 
@@ -691,7 +701,7 @@ class Recovery:
         self._set_position(self.plan["assumed"])
         self._travel(self.plan["lift"], phoenix.z_speed)
         self._save_stage("lifted", self.toolhead.get_position()[:4])
-        self.route, reason = phoenix.homing.choose(self.toolhead.get_position()[:4])
+        reason = self._choose_homing(self.toolhead.get_position()[:4])
         self.warnings.pop("xy_not_homed", None)
         if self.route is None:
             self.warnings["xy_not_homed"] = reason
@@ -700,6 +710,7 @@ class Recovery:
             lift_z = self.plan["lift"][2]
             phoenix.homing.home(self.route, lift_z, lift_z)
             self._still_moving()
+            self.job["xy_lost"] = False
             self._save_stage("homed", self.toolhead.get_position()[:4])
         self._enter("parking")
         if phoenix.profile_ready:

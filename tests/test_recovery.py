@@ -1134,16 +1134,54 @@ class RestartTests(RecoveryCase):
         self.assertEqual(p.get_status(0)["assumed_position"], [5., 6., 20.6])
         self.assertEqual(p._analysis()["position_source"], {"x": "live", "y": "live", "z": "recorded"})
 
+    def left_by_04(self, fence):
+        p = self.saved_job()
+        if fence:
+            p.journal.fence.write_text("{}")
+        else:
+            p.journal.save(dict(p.job, phase="blocked", error="Motors were disabled"))
+        self.boot()
+
+    def test_records_of_04_without_homing_are_refused(self):
+        """0.4.x may have parked the head: X and Y of the last checkpoint are not where it is."""
+        for fence in (False, True):
+            with self.subTest(fence=fence):
+                self.setUp()
+                self.config.values["home_xy"] = False
+                self.left_by_04(fence)
+                self.assertEqual((self.phoenix.phase, self.r["blocker"]), (
+                    "blocked", {"code": "position_lost", "text": recovery.POSITION_LOST}))
+                self.refused("position is unknown", "LIFT")
+                self.boot()
+                self.assertEqual(self.r["blocker"]["code"], "position_lost")
+                # Homing that is allowed again brings the recovery back.
+                self.config.values["home_xy"] = True
+                self.boot()
+                self.assertEqual((self.phoenix.phase, self.codes()), ("detected", ["lift_interrupted"]))
+                self.assertEqual(self.printer.toolhead.moves, [])
+
+    def test_lost_xy_is_remembered_until_they_are_homed(self):
+        self.left_by_04(True)
+        choose = self.phoenix.homing.choose
+        # Homing turns out impossible after the lift: no sideways move either.
+        self.phoenix.homing.choose = lambda lifted: (
+            (None, "no") if self.printer.toolhead.moves else choose(lifted))
+        self.send("CHECK", ITEM="part_attached", VALUE=1)
+        self.send("CHECK", ITEM="path_clear", VALUE=1)
+        self.run_recovery("LIFT")
+        self.assertEqual((self.r["blocker"]["code"], self.positions()), ("position_lost", [[130., 100., 25.6]]))
+        self.assertTrue(self.boot().job["xy_lost"])
+        self.lift()
+        self.assertFalse(self.phoenix.job["xy_lost"])
+        self.config.values["home_xy"] = False
+        self.boot()
+        self.assertEqual(self.codes(), ["xy_not_homed", "z_unheld"])
+
     def test_records_that_04_left_blocked_are_offered(self):
         for fence in (False, True):
             with self.subTest(fence=fence):
                 self.setUp()
-                p = self.saved_job()
-                if fence:
-                    p.journal.fence.write_text("{}")
-                else:
-                    p.journal.save(dict(p.job, phase="blocked", error="Motors were disabled"))
-                self.boot()
+                self.left_by_04(fence)
                 self.assertEqual((self.phoenix.phase, self.codes()), ("detected", ["lift_interrupted"]))
                 self.lift()
                 self.run_recovery("HEAT", "RESUME")
