@@ -29,7 +29,7 @@ FAILURE_RETRY = 10.
 # Queued motion (seconds) that must be left before the file reader is held up.
 MIN_MOTION_BUFFER = 0.75
 # Older checkpoints are kept about this far apart (seconds), so that a short
-# save_interval does not shorten the choice of earlier resume points.
+# checkpoint_interval does not shorten the choice of earlier resume points.
 HISTORY_SPACING = 1.5
 RECORDING_WARNINGS = {
     "skew": "Skew correction is active and cannot be read completely.",
@@ -69,7 +69,12 @@ class Phoenix:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        self.interval = config.getfloat("save_interval", 0.5, minval=0.5)
+        self.interval = config.getfloat("checkpoint_interval", 0.5, minval=0.5)
+        # The installer of 0.4.x wrote this option with 2 seconds into every
+        # config. It must still load, but it no longer slows recording down.
+        if config.getfloat("save_interval", None) is not None:
+            logging.info("Phoenix ignores save_interval; checkpoint_interval replaces it (now %.1f s)",
+                         self.interval)
         self.history_size = config.getint("history_size", 30, minval=2, maxval=120)
         self.profile_ready = config.getboolean("profile_ready", False)
         self.profile_error = None

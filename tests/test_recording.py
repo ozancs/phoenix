@@ -182,6 +182,14 @@ class RecordingTests(unittest.TestCase):
         self.sample()
         self.assertEqual(len(self.saved()["checkpoints"]), 1)
 
+    def test_save_interval_of_old_installs_loads_but_is_ignored(self):
+        self.config.values["save_interval"] = 2.
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(Phoenix(self.config).interval, .5)
+        self.assertIn("ignores save_interval", logs.output[0])
+        self.config.values["checkpoint_interval"] = 1.
+        self.assertEqual(Phoenix(self.config).interval, 1.)
+
     def test_short_interval_keeps_older_points_apart(self):
         p = self.printing()
         for step in range(200):
