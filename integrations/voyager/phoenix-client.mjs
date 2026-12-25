@@ -1,9 +1,11 @@
 // Phoenix API v1 helpers. No network connection, Vue state or printer credentials.
 // Voyager supplies its existing Moonraker transport and printer-scoped store.
+// The six checks of 0.4.x; 0.5 accepts them and needs only bed_attached and path_clear.
 export const CHECKS = Object.freeze([
   'bed_attached', 'axes_unmoved', 'plate_unmoved', 'nozzle_free',
   'path_clear', 'uncertainty_accepted',
 ]);
+export const RECOVERY_CHECKS = Object.freeze(['part_attached', 'path_clear']);
 
 export function parsePhoenixEvent(line) {
   const prefix = '// phoenix:event ';
@@ -18,7 +20,7 @@ export function parsePhoenixEvent(line) {
 }
 
 export function checkCommand(item, checked) {
-  if (!CHECKS.includes(item) || typeof checked !== 'boolean') throw new Error('Invalid checklist input');
+  if (![...CHECKS, ...RECOVERY_CHECKS].includes(item) || typeof checked !== 'boolean') throw new Error('Invalid checklist input');
   return `PHOENIX_CHECK ITEM=${item} VALUE=${checked ? 1 : 0}`;
 }
 
@@ -37,20 +39,48 @@ export function canResume(status, cleaned, pathClear) {
     && cleaned === true && pathClear === true;
 }
 
-// config_review_needed: an old record cannot show which settings changed. The
-// user must confirm that steppers, kinematics and travel limits are unchanged.
-export function prepareCommand(status, { configReviewed = false } = {}) {
+export function prepareCommand(status) {
   if (!canPrepare(status)) throw new Error('Recovery preparation is not ready');
-  if (status.config_review_needed === true) {
-    if (configReviewed !== true) throw new Error('Confirm the changed printer configuration first');
-    return 'PHOENIX_PREPARE ACCEPT_CONFIG=1';
-  }
   return 'PHOENIX_PREPARE';
 }
 
 export function resumeCommand(status, cleaned, pathClear) {
   if (!canResume(status, cleaned, pathClear)) throw new Error('Recovery resume is not ready');
   return 'PHOENIX_RESUME CLEANED=1 PATH_CLEAR=1';
+}
+
+// Phoenix 0.5: status.recovery.can says what the printer accepts now.
+function allow(status, action) {
+  if (status?.api_version !== 1 || status.recovery?.can?.[action] !== true) {
+    throw new Error('Recovery does not accept this step now');
+  }
+}
+
+// Auto pilot moves and heats by itself: confirmed means that a person said the
+// part is stuck to the bed and nothing is in the way.
+export function recoverCommand(status, mode, confirmed = false) {
+  allow(status, 'recover');
+  if (mode === 'guided') return 'PHOENIX_RECOVER MODE=GUIDED';
+  if (mode !== 'auto' || confirmed !== true || status.recovery.autopilot_available !== true) {
+    throw new Error('Auto pilot is not available or not confirmed');
+  }
+  return 'PHOENIX_RECOVER MODE=AUTO CONFIRM=1';
+}
+
+const STAGE_COMMANDS = Object.freeze({
+  lift: 'PHOENIX_LIFT', heat: 'PHOENIX_HEAT', resume: 'PHOENIX_RESUME', cancel: 'PHOENIX_CANCEL',
+});
+
+export function stageCommand(status, action) {
+  if (!Object.hasOwn(STAGE_COMMANDS, action)) throw new Error('Invalid recovery step');
+  allow(status, action);
+  return STAGE_COMMANDS[action];
+}
+
+export function primeCommand(status, length) {
+  allow(status, 'prime');
+  if (!Number.isFinite(length) || length === 0 || Math.abs(length) > 50) throw new Error('Invalid prime length');
+  return `PHOENIX_PRIME LENGTH=${length}`;
 }
 
 export function setupProfileCommand(status, { x, y, clearance, useCurrent = false, confirmed = false }) {

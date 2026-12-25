@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CHECKS, parsePhoenixEvent, checkCommand, selectCommand, createAlertObserver,
-  canPrepare, prepareCommand, resumeCommand, setupProfileCommand } from '../integrations/voyager/phoenix-client.mjs';
+  canPrepare, prepareCommand, recoverCommand, stageCommand, primeCommand, resumeCommand,
+  setupProfileCommand } from '../integrations/voyager/phoenix-client.mjs';
 
 test('malformed/unrelated/future-version events are ignored', () => {
   for (const line of [null, 'hello', '// phoenix:event {', '// phoenix:event {"api_version":2}']) {
@@ -22,9 +23,26 @@ test('all checklist conditions and reviewed profile required', () => {
   for (const key of CHECKS) assert.equal(canPrepare({ ...status, checks: { ...status.checks, [key]: false } }), false);
   assert.equal(canPrepare({ ...status, busy: true }), false);
   assert.equal(canPrepare({ ...status, profile_ready: false }), false);
-  const review = { ...status, config_review_needed: true };
-  assert.throws(() => prepareCommand(review));
-  assert.equal(prepareCommand(review, { configReviewed: true }), 'PHOENIX_PREPARE ACCEPT_CONFIG=1');
+});
+test('recovery steps are built only while the printer accepts them', () => {
+  const status = (can, recovery = {}) => ({ api_version: 1, recovery: { can, ...recovery } });
+  assert.equal(checkCommand('part_attached', true), 'PHOENIX_CHECK ITEM=part_attached VALUE=1');
+  assert.equal(recoverCommand(status({ recover: true }), 'guided'), 'PHOENIX_RECOVER MODE=GUIDED');
+  const auto = status({ recover: true }, { autopilot_available: true });
+  assert.equal(recoverCommand(auto, 'auto', true), 'PHOENIX_RECOVER MODE=AUTO CONFIRM=1');
+  assert.throws(() => recoverCommand(auto, 'auto'));
+  assert.throws(() => recoverCommand(status({ recover: true }), 'auto', true));
+  assert.throws(() => recoverCommand(status({ recover: false }), 'guided'));
+  assert.throws(() => recoverCommand(auto, 'AUTO CONFIRM=1', true));
+  for (const [action, command] of Object.entries({
+    lift: 'PHOENIX_LIFT', heat: 'PHOENIX_HEAT', resume: 'PHOENIX_RESUME', cancel: 'PHOENIX_CANCEL' })) {
+    assert.equal(stageCommand(status({ [action]: true }), action), command);
+    assert.throws(() => stageCommand(status({}), action));
+    assert.throws(() => stageCommand({ api_version: 1 }, action));
+  }
+  assert.throws(() => stageCommand(status({ constructor: true }), 'constructor'));
+  assert.equal(primeCommand(status({ prime: true }), -2), 'PHOENIX_PRIME LENGTH=-2');
+  for (const length of [0, 51, NaN, '10\nG28']) assert.throws(() => primeCommand(status({ prime: true }), length));
 });
 test('resume is a separate explicit action', () => {
   assert.throws(() => resumeCommand({ api_version: 1, phase: 'prepared' }, false, true));
