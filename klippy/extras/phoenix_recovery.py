@@ -172,6 +172,7 @@ class Recovery:
                 "autopilot_reason_code": reason_code,
                 "temps": self._temperatures(), "release_temp": self.release_temp(),
                 "heated": self.heated, "primed": self.primed, "countdown": self.countdown,
+                "autopilot_countdown": self.phoenix.autopilot_countdown,
                 "can": self.allowed()}
 
     def _temperatures(self):

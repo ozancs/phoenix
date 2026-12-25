@@ -86,6 +86,7 @@ class GuidedTests(RecoveryCase):
         self.assertEqual(self.r["warnings"], [])
         self.assertTrue(self.r["autopilot_available"])
         self.assertIsNone(self.r["autopilot_reason_code"])
+        self.assertEqual(self.r["autopilot_countdown"], 10.)
         p.recovery.inspect_soon()
         self.assertEqual(self.r["autopilot_reason_code"], "checking")
         self.assertEqual(self.printer.toolhead.moves, [])
