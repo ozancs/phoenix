@@ -22,7 +22,7 @@ from .phoenix_core import (HardStop, Journal, JournalWriter, atomic_write, canon
                            initialize_recording, run_disk_task)
 from .phoenix_homing import XYHoming  # noqa: E402
 from .phoenix_prompt import recovery_screen  # noqa: E402
-from .phoenix_recovery import BEFORE_LIFT, LEGACY_CHECKS, RECORDED_WARNINGS, Recovery  # noqa: E402
+from .phoenix_recovery import BEFORE_LIFT, CHECKS, LEGACY_CHECKS, RECORDED_WARNINGS, Recovery  # noqa: E402
 from .phoenix_restore import SAFE_NAME  # noqa: E402
 
 VERSION = "0.5.0"
@@ -1338,6 +1338,7 @@ class Phoenix:
                              and all(axis in demo["homed_axes"] for axis in "xyz")
                              and self.object_status("print_stats").get("state") not in ("printing", "paused"))
         recovering = self._recovering()
+        warning_codes, recording_warning = self._recording_warning()
         return {"api_version": 1, "version": VERSION, "phase": self.phase,
                 "revision": self.revision, "busy": self.busy or recovering and self.recovery.busy,
                 "recovery_available": self.phase == "detected",
@@ -1358,7 +1359,7 @@ class Phoenix:
                 "assumed_position": self._assumed_position()[0],
                 "plan": (copy.deepcopy(self.recovery.plan)
                          if recovering and self.recovery.stage not in BEFORE_LIFT else None),
-                "recording_warning": self._recording_warning(),
+                "recording_warning": recording_warning, "recording_warning_codes": warning_codes,
                 "storage_error": self.writer.error if self.writer else self.error,
                 "journal_fallback": self.journal.fallback if self.journal else False,
                 "uncertainties": ["axes_assumed_unchanged", "queued_motion", "z_hop", "sample_gap"],
@@ -1382,16 +1383,20 @@ class Phoenix:
         return list(points[-1]["machine_position"][:3]), dict.fromkeys("xyz", "recorded")
 
     def _recording_warning(self):
-        """What a user should know about the recording of the running print."""
+        """Codes and text of what a user should know about the recording of the running print."""
         if self.start_file is not None and self.sample_error:
-            return "Recording has not started yet: %s. Phoenix keeps trying." % self.sample_error
+            return ["not_started"], ("Recording has not started yet: %s. Phoenix keeps trying."
+                                     % self.sample_error)
         if not self.active:
-            return None
+            return [], None
         if self.writer.error:
-            return "Checkpoints cannot be saved: %s. Phoenix keeps trying." % self.writer.error
+            return ["storage_failed"], ("Checkpoints cannot be saved: %s. Phoenix keeps trying."
+                                        % self.writer.error)
         if self.sample_error:
-            return "The last checkpoint was skipped: %s. Phoenix keeps trying." % self.sample_error
-        return " ".join(RECORDED_WARNINGS[code] for code in self.job.get("warnings", [])) or None
+            return ["sample_skipped"], ("The last checkpoint was skipped: %s. Phoenix keeps trying."
+                                        % self.sample_error)
+        codes = list(self.job.get("warnings", []))
+        return codes, " ".join(RECORDED_WARNINGS[code] for code in codes) or None
 
     def _analysis(self):
         """What a recovery starts from. Everything here is commanded, nothing is measured."""
@@ -1477,7 +1482,10 @@ class Phoenix:
         self._recovery_for(gcmd).recover(gcmd.get("MODE", "GUIDED").upper(), bool(gcmd.get_int("CONFIRM", 0)))
 
     def cmd_CHECK(self, gcmd):
-        self._recovery_for(gcmd).check(gcmd.get("ITEM"), bool(gcmd.get_int("VALUE", minval=0, maxval=1)))
+        recovery, item = self._recovery_for(gcmd), gcmd.get("ITEM")
+        recovery.check(item, bool(gcmd.get_int("VALUE", minval=0, maxval=1)))
+        if item.lower() not in CHECKS:
+            self._announce_warnings(gcmd)
 
     def cmd_SELECT(self, gcmd):
         self._recovery_for(gcmd).select(gcmd.get_int("INDEX", minval=0))
@@ -1485,7 +1493,14 @@ class Phoenix:
     def cmd_LIFT(self, gcmd):
         self._recovery_for(gcmd).lift()
 
-    cmd_PREPARE = cmd_LIFT
+    def cmd_PREPARE(self, gcmd):
+        self.cmd_LIFT(gcmd)
+        self._announce_warnings(gcmd)
+
+    def _announce_warnings(self, gcmd):
+        """Interfaces of the 0.4.x time do not know status.recovery and its warnings."""
+        for text in self.recovery.new_warnings():
+            gcmd.respond_info("Phoenix warning: " + text)
 
     def cmd_HEAT(self, gcmd):
         self._recovery_for(gcmd).heat()

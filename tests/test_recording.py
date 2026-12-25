@@ -38,6 +38,9 @@ class RecordingTests(unittest.TestCase):
     def warning(self):
         return self.phoenix.get_status(100.)["recording_warning"]
 
+    def warning_codes(self):
+        return self.phoenix.get_status(100.)["recording_warning_codes"]
+
     def test_failing_samples_keep_earlier_checkpoints_and_recording(self):
         p = self.printing()
         self.sample(p.interval)
@@ -49,6 +52,7 @@ class RecordingTests(unittest.TestCase):
             for delay in (p.interval, 1., 2., 4., 8., 10., 10.):
                 self.sample(delay)
             self.assertIn("capture failed", self.warning())
+            self.assertEqual(self.warning_codes(), ["sample_skipped"])
         self.assertEqual(len(logs.records), 1)
         self.assertTrue(p.active)
         self.assertEqual(len(self.saved()["checkpoints"]), 2)
@@ -81,6 +85,7 @@ class RecordingTests(unittest.TestCase):
         with patch.object(core.os, "fsync", side_effect=OSError("disk full")):
             self.sample(p.interval)
             self.assertIn("disk full", self.warning())
+            self.assertEqual(self.warning_codes(), ["storage_failed"])
         self.printer.stats["state"] = "paused"  # No new checkpoint: the retry alone must save it.
         self.sample()
         self.assertIsNone(self.warning())
@@ -147,10 +152,10 @@ class RecordingTests(unittest.TestCase):
                 job = self.saved()
                 self.assertEqual(job["warnings"], [code])
                 self.assertEqual(job["checkpoints"][-1]["corrections"].get(code), value)
-                self.assertEqual(self.warning(), RECORDED_WARNINGS[code])
+                self.assertEqual((self.warning(), self.warning_codes()), (RECORDED_WARNINGS[code], [code]))
                 del self.printer.objects[name]
                 self.sample()
-                self.assertIsNone(self.warning())
+                self.assertEqual((self.warning(), self.warning_codes()), (None, []))
 
     def test_inactive_corrections_give_no_warning(self):
         self.printer.objects.update(

@@ -77,6 +77,7 @@ class Recovery:
         self.stage, self.mode, self.error = "offer", None, None
         self.checks = dict.fromkeys(CHECKS, False)
         self.heated = self.primed = self.priming = False
+        self.announced = set()  # Codes of the warnings that the console has shown.
         self.resume_when_heated = False
         self.countdown = self.deadline = None
         self.holding = {}  # Targets that the current wait relies on.
@@ -133,13 +134,20 @@ class Recovery:
     def legacy_checks(self):
         return {name: check is None or self.checks[check] for name, check in LEGACY_CHECKS.items()}
 
-    def autopilot_reason(self):
-        """Why Auto pilot is not offered; None when it is."""
+    def autopilot_refusal(self):
+        """Code and text of why Auto pilot is not offered; None twice when it is."""
         if self.blocker:
-            return self.blocker["text"]
+            return "blocked", self.blocker["text"]
         if not self.inspected:
-            return "Phoenix is still checking the saved print."
-        return next(iter(self.position_warnings()), None)
+            return "checking", "Phoenix is still checking the saved print."
+        return next(((code, self.warnings[code]) for code in POSITION_WARNINGS if code in self.warnings),
+                    (None, None))
+
+    def new_warnings(self):
+        """Texts of the warnings that this recovery has not announced yet."""
+        codes = [code for code in self.warnings if code not in self.announced]
+        self.announced.update(codes)
+        return [self.warnings[code] for code in codes]
 
     def position_warnings(self):
         return [self.warnings[code] for code in POSITION_WARNINGS if code in self.warnings]
@@ -154,13 +162,14 @@ class Recovery:
         return {name: free and value for name, value in actions.items()}
 
     def status(self):
-        reason = self.autopilot_reason()
+        reason_code, reason = self.autopilot_refusal()
         return {"mode": self.mode, "stage": self.stage,
                 "checklist": [{"id": name, "checked": self.checks[name]} for name in CHECKS],
                 "warnings": [{"code": code, "text": text, "position": code in POSITION_WARNINGS}
                              for code, text in self.warnings.items()],
                 "blocker": self.blocker,
                 "autopilot_available": reason is None, "autopilot_reason": reason,
+                "autopilot_reason_code": reason_code,
                 "temps": self._temperatures(), "release_temp": self.release_temp(),
                 "heated": self.heated, "primed": self.primed, "countdown": self.countdown,
                 "can": self.allowed()}
@@ -204,8 +213,9 @@ class Recovery:
                              "part is stuck to the bed and nothing is in the way.")
         else:
             self._inspect_or_refuse()
-            if self.autopilot_reason():
-                raise ValueError("Auto pilot is not available: " + self.autopilot_reason())
+            reason = self.autopilot_refusal()[1]
+            if reason:
+                raise ValueError("Auto pilot is not available: " + reason)
             self.checks = dict.fromkeys(CHECKS, True)
             self.mode = "auto"
             self._start_lift()
@@ -719,7 +729,7 @@ class Recovery:
         self.z_frame = phoenix.homing.z_frame()
         self._enter("parked")
         self.gcode.respond_info("Phoenix: parked. Z was not homed; it keeps the saved height.")
-        if self.mode == "auto" and self.autopilot_reason() is None:
+        if self.mode == "auto" and self.autopilot_refusal() == (None, None):
             self._start_heating()
         else:
             self.mode = "guided"

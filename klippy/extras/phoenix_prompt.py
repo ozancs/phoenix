@@ -86,7 +86,7 @@ def _offer(recovery):
             time.strftime("%Y-%m-%d %H:%M", time.localtime(point["saved_at"])))))
     lines += [text(warning) for warning in recovery.warnings.values()]
     lines.append(button("Guided: one button per step", "PHOENIX_RECOVER MODE=GUIDED REFRESH=1", "primary"))
-    if recovery.autopilot_reason() is None:
+    if recovery.autopilot_refusal() == (None, None):
         lines.append(button("Auto pilot: everything by itself", "PHOENIX_PROMPT VIEW=AUTO"))
     lines.append(button("Other resume points", "PHOENIX_PROMPT VIEW=POINTS"))
     return lines

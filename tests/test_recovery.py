@@ -85,6 +85,9 @@ class GuidedTests(RecoveryCase):
         self.assertEqual(self.pressable(), {"recover"})
         self.assertEqual(self.r["warnings"], [])
         self.assertTrue(self.r["autopilot_available"])
+        self.assertIsNone(self.r["autopilot_reason_code"])
+        p.recovery.inspect_soon()
+        self.assertEqual(self.r["autopilot_reason_code"], "checking")
         self.assertEqual(self.printer.toolhead.moves, [])
         self.assertEqual(self.printer.toolhead.set_positions, [])
         self.assertEqual(self.printer.gcode.commands, [])
@@ -399,6 +402,7 @@ class AutoPilotTests(RecoveryCase):
         self.assertTrue(self.r["warnings"][0]["position"])
         self.assertFalse(self.r["autopilot_available"])
         self.assertIn("X and Y are not homed", self.r["autopilot_reason"])
+        self.assertEqual(self.r["autopilot_reason_code"], "xy_not_homed")
         self.refused("Auto pilot is not available", "RECOVER", MODE="AUTO", CONFIRM=1)
         self.lift()
         self.run_recovery("HEAT", "RESUME")
@@ -565,6 +569,7 @@ class HardStopTests(RecoveryCase):
         self.assertEqual((status["phase"], status["recovery"]["blocker"]["code"]), ("blocked", code))
         self.assertEqual(status["error"], status["recovery"]["blocker"]["text"])
         self.assertFalse(status["recovery"]["autopilot_available"])
+        self.assertEqual(status["recovery"]["autopilot_reason_code"], "blocked")
         self.assertEqual(self.pressable(), set())
         for name, params in (("RECOVER", {}), ("CHECK", {"ITEM": "path_clear", "VALUE": 1}),
                              ("LIFT", {}), ("HEAT", {}), ("RESUME", {})):
@@ -1356,6 +1361,30 @@ class LegacyClientTests(RecoveryCase):
         for name, value in (("heater_bed", 60.), ("heater_generic chamber", 45.)):
             self.warm(name, value)
         self.wait_for("recording")
+
+    def test_warnings_are_told_once_on_the_console(self):
+        """These interfaces do not read status.recovery."""
+        def send(name, **params):
+            command = Command(**params)
+            self.printer.gcode.handlers["PHOENIX_" + name](command)
+            return command.messages
+        self.config.values["home_xy"] = False
+        self.offered(slow=True)
+        p = self.boot()
+        p.job["motion_config"] = None
+        p.recovery.inspect()
+        texts = ["Phoenix warning: " + text for text in p.recovery.warnings.values()]
+        self.assertEqual(len(texts), 2)
+        self.assertEqual(send("CHECK", ITEM="path_clear", VALUE=1), [])  # Also a name of 0.5.
+        self.assertEqual(send("CHECK", ITEM="bed_attached", VALUE=1), texts)
+        self.assertEqual(send("CHECK", ITEM="nozzle_free", VALUE=1), [])
+        p.recovery.warnings["skew"] = "New since then."
+        with patch.object(p.recovery, "inspect"):
+            self.assertEqual(send("PREPARE"), ["Phoenix warning: New since then."])
+            self.assertEqual(self.r["stage"], "warming")
+            send("CANCEL")
+            p.recovery.announced.clear()
+            self.assertEqual(send("LIFT"), [])
 
     def test_dropped_checks_read_true_and_unknown_ones_are_refused(self):
         self.offered()
