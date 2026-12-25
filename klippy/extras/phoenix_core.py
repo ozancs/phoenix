@@ -212,9 +212,10 @@ class Journal:
         return dict(job, meshes=meshes)
 
     def _store_meshes(self, job):
-        """Write meshes not yet on disk; the job itself keeps only their ids."""
+        """Write meshes not yet on disk. Returns a copy of the job with only their
+        ids: the caller goes on changing its own job."""
         if "meshes" not in job:
-            return job
+            return dict(job)
         for mesh_id, record in job["meshes"].items():
             if mesh_id not in self.stored_meshes:
                 atomic_write(self._mesh(mesh_id), seal(record))

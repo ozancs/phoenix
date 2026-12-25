@@ -55,6 +55,16 @@ class RecordingTests(unittest.TestCase):
         self.assertIsNone(self.warning())
         self.assertEqual(len(self.saved()["checkpoints"]), 3)
 
+    def test_object_definitions_are_saved_with_the_first_checkpoint(self):
+        status = {"objects": [{"name": "PART_A", "center": [1., 2.]}]}
+        self.printer.objects["exclude_object"] = SimpleNamespace(get_status=lambda t: status)
+        self.printing()
+        self.sample()
+        self.assertEqual(self.saved()["objects"], status["objects"])
+        status["objects"] = status["objects"] + [{"name": "PART_B"}]
+        self.sample()
+        self.assertEqual([obj["name"] for obj in self.saved()["objects"]], ["PART_A", "PART_B"])
+
     def test_failing_print_command_does_not_touch_the_recording(self):
         p = self.printing()
         self.sample()

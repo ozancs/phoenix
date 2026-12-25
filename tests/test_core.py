@@ -158,6 +158,11 @@ class JournalLogTests(unittest.TestCase):
                          {k: v for k, v in after.items() if k != log})
         self.assertEqual(Journal(self.root).load(), self.job)
 
+    def test_job_changed_in_place_after_a_save_is_still_compared(self):
+        self.job["objects"] = [{"name": "PART_A"}]
+        self.store.record(self.job)
+        self.assertEqual(Journal(self.root).load()["objects"], [{"name": "PART_A"}])
+
     def test_history_limit_and_replaced_point_survive_reopen(self):
         for offset in range(5):
             self.add(offset)
