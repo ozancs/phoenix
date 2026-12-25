@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -117,6 +118,9 @@ class AnalysisTests(unittest.TestCase):
             path.write_bytes(b"G1 X1\nG1 X2\n")
             identity = file_identity(path, directory)
             path.write_bytes(b"G1 X9\nG1 X2\n")
+            # Within one clock tick the time can stay the same; an edit by hand is later.
+            later = path.stat().st_mtime_ns + 10**9
+            os.utime(path, ns=(later, later))
             with self.assertRaisesRegex(ValueError, "not the file"):
                 verify_file(identity, directory, 6)
 
