@@ -50,8 +50,8 @@ EXTRA_HEATER_LIMIT = 600.  # A chamber may never get there; do not wait forever.
 RECHECK_FILE = 10.  # Seconds between looks at a file that is missing or changed.
 PRIME_LIMIT = 50.  # mm
 POSITION_LOST = ("An older Phoenix version was moving the head when Klipper stopped, so its X and Y position is "
-                 "unknown, and X and Y cannot be homed. Allow homing with home_xy: True in [phoenix] or "
-                 "PHOENIX_HOME_XY MODE=G28 CONFIRM=1, or discard this recovery.")
+                 "unknown, and X and Y cannot be homed. If X/Y homing was switched off, allow it (home_xy: True "
+                 "in [phoenix], or PHOENIX_HOME_XY MODE=G28 CONFIRM=1). Otherwise discard this recovery.")
 
 
 class Recovery:
