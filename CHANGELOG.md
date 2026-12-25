@@ -8,10 +8,14 @@ Recovery
 - Auto pilot does the whole recovery after one confirmation, without priming. When the temperatures have settled it counts down 10 seconds, so that you can pick off ooze with tweezers. Cancel hands over to Guided at the step it had reached. It never starts by itself.
 - A cold nozzle is warmed to 150 °C before the lift, so that it comes free of the part.
 - Two checks instead of six: the part is stuck to the bed, and nothing is in the way.
-- Recovery no longer refuses for unrelated reasons. Changed printer settings, a mesh that cannot be rebuilt exactly, unknown G-code state, a removed fan or heater and an object that cannot be excluded again are shown as warnings, and recovery goes on. It stops only when there is no recovery point, the file is missing or different, the printer is not supported, the saved position cannot be reached, X/Y homing touched Z, or another print is running.
-- Phoenix finds out by itself how to home X and Y. It reads a `homing_override` or G28 macro without running it, and goes past it when it would touch Z. The question about G28 X Y is gone.
+- Recovery no longer refuses for unrelated reasons. Changed printer settings, a mesh that cannot be rebuilt exactly, unknown G-code state, a removed fan or heater and an object that cannot be excluded again are shown as warnings, and recovery goes on. It stops only when there is no recovery point, the file is missing or different, the printer is not supported, the saved position cannot be reached or is unknown, X/Y homing touched Z, or another print is running.
+- Phoenix finds out by itself how to home X and Y. It reads a `homing_override` or G28 macro without running it, and goes past it when it would home Z, lower the nozzle or change the Z origin. A routine that still tries to go down is stopped before it moves. The question about G28 X Y is gone.
+- While the nozzle hangs above the part, G28 with Z and probing are refused before anything moves, also with a Z probe on current Klipper.
+- When Klipper shuts down in the middle of a lift, Phoenix no longer takes the height that the nozzle did not reach.
 - After a Klipper restart or with the motors switched off in the middle of a recovery, the recovery is offered again instead of being blocked.
-- Skew correction and thermal Z adjustment are restored.
+- Skew correction and thermal Z adjustment are restored, also several named sections on Kalico.
+- A recovery that 0.4.x left unfinished is refused when X and Y cannot be homed, because the head may already have been parked.
+- An unchanged G-code file is read only once, so the hot nozzle does not wait on the part for a large file.
 - Waiting for temperatures no longer blocks the console. Cancel, Discard and the heater controls work meanwhile.
 - A park point is no longer required.
 - A print that stopped with an error and goes on with M24 is recorded again.
@@ -26,7 +30,8 @@ Recording
 
 For interfaces
 
-- New commands `PHOENIX_RECOVER`, `PHOENIX_LIFT` and `PHOENIX_CANCEL`, new status objects `recovery` and `recording_warning`. Existing commands and status fields still work. `PHOENIX_PREPARE`, `PHOENIX_HEAT` and `PHOENIX_RESUME` now return at once, so watch `phase`.
+- New commands `PHOENIX_RECOVER`, `PHOENIX_LIFT` and `PHOENIX_CANCEL`, new status objects `recovery` and `recording_warning`. Existing commands and status fields still work. `PHOENIX_PREPARE`, `PHOENIX_HEAT` and `PHOENIX_RESUME` now return at once, so watch `phase`. `PHOENIX_PREPARE` and `PHOENIX_CHECK` with a name of 0.4.x also print the recovery warnings to the console.
+- `recovery.can` says what Phoenix accepts now. Nothing can be cancelled during a movement.
 
 Going back to 0.4.x: it cannot read recovery records of 0.5. Finish or discard a waiting recovery first.
 

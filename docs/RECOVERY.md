@@ -19,7 +19,7 @@ First choose how to recover:
 
 ## Auto pilot
 
-After heating, Phoenix waits 15 seconds (`autopilot_settle`) for the temperatures to settle and then counts down 10 seconds (`autopilot_countdown`). Use that time to pick off any ooze with tweezers. **Cancel** stops Auto pilot and leaves you in Guided at the step it had reached; a movement that has started is finished first.
+After heating, Phoenix waits 15 seconds (`autopilot_settle`) for the temperatures to settle and then counts down 10 seconds (`autopilot_countdown`). Use that time to pick off any ooze with tweezers. **Cancel** stops Auto pilot and leaves you in Guided at the step it had reached. A movement that has started cannot be cancelled; the printer's emergency stop still works.
 
 Auto pilot never starts by itself. It is not offered when the position is uncertain, for example when X and Y cannot be homed.
 
@@ -34,11 +34,14 @@ Phoenix shows what it could not restore and goes on. Changed printer settings, a
 - The printer is not supported, or the saved position is outside its travel limits.
 - There is no room above the print to lift the nozzle.
 - Homing X and Y changed the Z coordinate, or tried to home Z.
+- Phoenix 0.4.x was updated in the middle of a recovery, and X and Y cannot be homed. The head may stand at the park point, so its position is unknown. Allow homing, or discard the recovery.
 - Another print is running.
 
 ## How X and Y are homed
 
-Phoenix finds this out by itself; there is no question to answer. A `homing_override` or a G28 macro is read, not run: when it leaves Z alone for `G28 X Y`, Phoenix uses it. When it also homes Z, Phoenix goes past it and uses Klipper's own homing, provided X and Y have endstop switches. When X and Y are sensorless as well, they are not homed: the saved position is used, so the head must not have been moved.
+Phoenix finds this out by itself; there is no question to answer. A `homing_override` or a G28 macro is read, not run: when it leaves Z alone for `G28 X Y`, Phoenix uses it. When it also homes Z, moves the nozzle down or changes the Z origin first, Phoenix goes past it and uses Klipper's own homing, provided X and Y have endstop switches. When X and Y are sensorless as well, they are not homed: the saved position is used, so the head must not have been moved.
+
+While the nozzle hangs above the part, Phoenix refuses G28 with Z and probing, also when you send them yourself. A homing routine that tries to go below the lift height is stopped before it moves, and the next attempt goes past it.
 
 `PHOENIX_HOME_XY MODE=OFF CONFIRM=1` or `home_xy: False` keeps Phoenix from homing X and Y at all.
 
