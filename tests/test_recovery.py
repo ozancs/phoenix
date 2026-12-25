@@ -1,6 +1,7 @@
 """The recovery flow: Guided, Auto pilot, and every way a step can end."""
 import contextlib
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -600,6 +601,10 @@ class HardStopTests(RecoveryCase):
                 path.unlink()
                 if data:
                     path.write_bytes(data)
+                    # Written within one clock tick of the original, a file of the same
+                    # size can keep the time and the inode; an edit by hand never does.
+                    later = path.stat().st_mtime_ns + 10**9
+                    os.utime(path, ns=(later, later))
                 p.recovery.inspect()
                 self.blocked(code, p)
                 path.write_bytes(original)
