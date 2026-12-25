@@ -939,6 +939,15 @@ class ErrorPrintTests(RecoveryCase):
         self.run_recovery("HEAT", "RESUME")
         self.assertEqual(p.phase, "recording")
 
+    def test_recovered_print_that_fails_again_is_offered_again(self):
+        p = self.failed()
+        self.lift()
+        self.run_recovery("HEAT", "RESUME")
+        self.printer.sd.active = False
+        p._sample(200.)
+        self.assertEqual((p.phase, self.r["stage"]), ("detected", "offer"))
+        self.assertEqual(len(self.printer.reactor.timers), 2)
+
     def test_print_continued_with_m24_is_recorded_again(self):
         p = self.failed()
         self.printer.sd.active = True

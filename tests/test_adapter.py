@@ -612,6 +612,7 @@ class AdapterTests(unittest.TestCase):
                 self.assertFalse(p.active)
                 self.assertEqual(p.phase, "blocked")
                 self.assertIn("recovery off for this print", p.error)
+                p._homing_begin(SimpleNamespace(get_axes=lambda: [0, 1, 2]), [])
                 self.assertEqual(p.journal.load()["id"], "job1")
                 if value:
                     p.cmd_END(Command())

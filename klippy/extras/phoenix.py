@@ -225,6 +225,7 @@ class Phoenix:
 
     def _offer_recovery(self, reason):
         self.active, self.reason = False, reason
+        self._drop_recovery()  # The one that brought this print back earlier.
         self.recovery = Recovery(self, self.job)
         self.event("interrupted")
         self._safe_notice("Phoenix: interrupted print detected. Nothing moves by itself. "
@@ -240,7 +241,7 @@ class Phoenix:
         try:
             if not self.vsd.is_cmd_from_sd():
                 return False
-            if self._recovering():
+            if self._recovering() and self.unsupported_file is None:
                 self._finish("discarded")
             if self.demo["phase"] != "off":
                 self.demo = {"phase": "off"}
