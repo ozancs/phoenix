@@ -124,6 +124,7 @@ class Phoenix:
         self.ready = False
         self.startup_timing = None
         self.shutdown_seen = False
+        self.closing = False  # The record is being closed on disk; nothing may write it again.
         self.journal = self.writer = None
         for name, description in COMMANDS.items():
             self._register("PHOENIX_" + name, getattr(self, "cmd_" + name), description)
@@ -532,8 +533,8 @@ class Phoenix:
                 raise gcmd.error("That move would exceed the printer's travel limits.")
         self.busy = True
         try:
-            self._move_machine(lift, self.z_speed)
-            self._move_machine(target, min(self.travel_speed, 20.))
+            self.move_to(lift, self.z_speed)
+            self.move_to(target, min(self.travel_speed, 20.))
         finally:
             self.busy = False
         followup = self.gcode.create_gcode_command("PHOENIX_SETUP", "PHOENIX_SETUP EDIT=1", {"EDIT": "1"})
@@ -679,7 +680,7 @@ class Phoenix:
     def _demo_move(self, position, speed):
         if self.demo["phase"] == "blocked":
             raise ValueError(self.demo["error"])
-        self._move_machine(position, speed)
+        self.move_to(position, speed)
         if self.demo["phase"] == "blocked":
             raise ValueError(self.demo["error"])
 
@@ -967,6 +968,8 @@ class Phoenix:
 
         Returns the delay before the next tick.
         """
+        if self.shutdown_seen or self.closing:
+            return self.interval
         current = getattr(self.vsd, "current_file", None)
         if self.unsupported_file is not None and current is not self.unsupported_file:
             self._unsupported_print_ended()
@@ -1000,7 +1003,7 @@ class Phoenix:
         if state == "paused":
             # The pause macro parks the head away from the last checkpoint.
             # A power loss now must start from the paused position.
-            if not self.gcode.get_mutex().test():
+            if not self.gcode.get_mutex().test() and self.head_at_rest(self.reactor.monotonic()):
                 self.note_head_position(list(self.toolhead.get_position())[:4])
             return self.interval
         # Printing again: the head is back at the print. Clear at once, not only
@@ -1043,8 +1046,13 @@ class Phoenix:
         self.active, self.state, self.reason = True, "recording", ""
         self.event("recording_started")
 
+    def head_at_rest(self, eventtime):
+        """While moves are queued, get_position() is where the head will be."""
+        print_time, estimated_print_time, lookahead_empty = self.toolhead.check_busy(eventtime)
+        return lookahead_empty and print_time <= estimated_print_time
+
     def note_head_position(self, position):
-        if self.job.get("paused_position") != position:
+        if not self.shutdown_seen and self.job.get("paused_position") != position:
             self.job["paused_position"] = position
             self.writer.submit(self.job)
 
@@ -1090,7 +1098,7 @@ class Phoenix:
             self.job["max_z"] = z
 
     def _finish(self, phase):
-        recording, self.active = self.active, False
+        recording, self.active, self.closing = self.active, False, True
         if self.recovery:
             self.recovery.halt()
 
@@ -1104,6 +1112,8 @@ class Phoenix:
             # Not closed on disk: while recording, the next sample tries again.
             self.active = recording
             raise
+        finally:
+            self.closing = False
         self._drop_recovery()
         self.state, self.job = "idle", None
         self.event(phase)
@@ -1437,12 +1447,18 @@ class Phoenix:
             return abs(latest["layer_z"] - point["layer_z"]) <= SELECTION_TOLERANCE
         return point["gcode_position"][2] >= latest["gcode_position"][2] - SELECTION_TOLERANCE
 
-    def _move_machine(self, xyz, speed):
-        position = list(self.toolhead.get_position())
-        position[:3] = xyz
-        self.toolhead.move(position, speed)
+    def move_to(self, xyz, speed):
+        """Move in machine coordinates and return when the head is there."""
+        self.toolhead.move(list(xyz) + list(self.toolhead.get_position())[3:], speed)
         self.toolhead.wait_moves()
+        self.check_running()
         self.move.reset_last_position()
+
+    def check_running(self):
+        """After a shutdown wait_moves() returns at once and get_position() is the end of
+        a move that stopped on its way."""
+        if self.shutdown_seen:
+            raise self.gcode.error("Klipper has shut down. Restart it to recover the print.")
 
     def recording_resumed(self):
         """The recovered print runs: record it like any other."""

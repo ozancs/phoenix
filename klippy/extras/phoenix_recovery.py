@@ -326,7 +326,7 @@ class Recovery:
             stop = HardStop("file_missing", "The G-code file cannot be read: %s." % exc)
         except (ValueError, KeyError, TypeError) as exc:
             stop = HardStop("record_invalid", "The saved record cannot be used: %s." % exc)
-        if self.stage in MOVING or self.point is not point:
+        if self.stage in MOVING or self.point is not point or self.job.get("blocker"):
             return  # Overtaken by a command while the file was read.
         changed = (stop and stop.code) != (self.stop and self.stop.code)
         self._set_stop(stop)
@@ -349,8 +349,11 @@ class Recovery:
             return
         if self.inspect_at is not None and eventtime >= self.inspect_at:
             self.inspect()
+        if self.phoenix.recovery is not self:
+            return  # Discarded, or replaced by a new print, while the file was read.
         homed = self.toolhead.get_status(eventtime).get("homed_axes", "")
-        if homed == "xyz" and self.stage not in MOVING and not self.unsaved:
+        if (homed == "xyz" and self.stage not in MOVING and not self.unsaved
+                and self.phoenix.head_at_rest(eventtime)):
             # A restart from here must know where the head was left.
             self.phoenix.note_head_position(list(self.toolhead.get_position())[:4])
 
@@ -625,13 +628,14 @@ class Recovery:
     # ---- motion; runs in the timer and holds the G-code lock ----
 
     def _save_stage(self, stage, position=None):
-        """Write the stage to disk before anything else moves.
+        """Write the stage to disk before anything else moves, never after a shutdown.
 
         When the disk refuses the very first one, nothing more is written: the record
         then says that the nozzle is still on the print, which is the safe mistake.
         Later only the way down has to be saved, because the disk then says that
         the nozzle is up.
         """
+        self.phoenix.check_running()
         self.job["recovery"] = {"stage": stage}
         if position is not None:
             self.job["paused_position"] = list(position)
@@ -650,18 +654,18 @@ class Recovery:
             self.unsaved = stage == "lifting"
             self.warnings["storage_failed"] = ("The recovery state cannot be saved to disk. After a "
                                                "restart Phoenix would not know how far it got.")
+        self.phoenix.check_running()  # The disk took a while.
 
     def _travel(self, xyz, speed):
-        self.toolhead.move(list(xyz) + list(self.toolhead.get_position())[3:], speed)
-        self.toolhead.wait_moves()
-        self.move.reset_last_position()
+        self.phoenix.move_to(xyz, speed)
         self._still_moving()
 
     def _raise_to(self, z):
         self._travel(self.toolhead.get_position()[:2] + [z], self.phoenix.z_speed)
 
     def _still_moving(self):
-        """Motors off or a forbidden homing changed the stage behind our back."""
+        """Motors off, a forbidden homing or a shutdown came behind our back."""
+        self.phoenix.check_running()
         if self.stop is not None:
             raise self.stop
         if self.stage not in MOVING:
@@ -731,7 +735,7 @@ class Recovery:
             self._continue_file(point)
         except Exception:
             # A hot nozzle must not rest on the part.
-            if self.stage in MOVING and self.stop is None:
+            if self.stage in MOVING and self.stop is None and not phoenix.shutdown_seen:
                 self._raise_to(safe_z)
                 self._save_stage("parked", self.toolhead.get_position()[:4])
             raise

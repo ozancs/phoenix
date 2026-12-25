@@ -211,9 +211,11 @@ class TestCompletion:
         self.result = None
 
     def wait(self):
-        while not self.ready.wait(.001):
+        while True:  # Other work gets a turn also when the disk is fast.
             if self.reactor.on_wait:
                 self.reactor.on_wait()
+            if self.ready.wait(.001):
+                break
         return self.result
 
 

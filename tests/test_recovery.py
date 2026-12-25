@@ -1,4 +1,5 @@
 """The recovery flow: Guided, Auto pilot, and every way a step can end."""
+import contextlib
 import json
 import unittest
 from types import SimpleNamespace
@@ -59,6 +60,17 @@ class RecoveryCase(unittest.TestCase):
     def refused(self, message, name, **params):
         with self.assertRaisesRegex(ValueError, message):
             self.send(name, **params)
+
+    def shut_down_during(self, stage):
+        """Klipper shuts down while the head is on its way: wait_moves() returns at once
+        and get_position() already is the end of the move."""
+        toolhead, move = self.printer.toolhead, self.printer.toolhead.move
+
+        def interrupted(position, speed):
+            move(position, speed)
+            if self.phoenix.recovery.stage == stage:
+                self.phoenix._shutdown()
+        toolhead.move = interrupted
 
     def positions(self):
         return [move[0][:3] for move in self.printer.toolhead.moves]
@@ -591,6 +603,40 @@ class HardStopTests(RecoveryCase):
                 self.assertEqual((p.phase, self.r["stage"]), ("detected", "offer"))
         self.assertEqual(self.printer.toolhead.moves, [])
 
+    def test_unchanged_file_is_read_only_once(self):
+        p = self.printing()
+        with patch.object(core.hashlib, "sha256", wraps=core.hashlib.sha256) as sha:
+            def whole_file_hashes():
+                return sum(not call.args for call in sha.call_args_list)
+            self.printer.restart()
+            core._file_sha256.cache_clear()
+            p._offer_recovery("unclean_shutdown")
+            p.recovery.inspect()
+            self.assertEqual(whole_file_hashes(), 1)
+            self.lift()
+            self.run_recovery("HEAT", "RESUME")
+            self.assertEqual((p.phase, whole_file_hashes()), ("recording", 1))
+
+    def test_changed_file_is_read_once_and_then_only_looked_at(self):
+        p = self.offered()
+        original = self.printer.sd.path.read_bytes()
+        self.printer.sd.path.write_bytes(original.replace(b"X100", b"X900"))
+        with patch.object(core.hashlib, "sha256", wraps=core.hashlib.sha256) as sha:
+            p.recovery.inspect()
+            self.tick(60.)
+            self.blocked("file_changed", p)
+            self.assertEqual(sum(not call.args for call in sha.call_args_list), 1)
+
+    def test_slow_inspection_does_not_clear_a_broken_z(self):
+        for code in ("z_changed", "z_homing"):
+            with self.subTest(code=code):
+                self.setUp()
+                p = self.offered()
+                self.printer.reactor.on_wait = lambda: p.recovery._block(HardStop(code, "Z is lost."))
+                p.recovery.inspect()
+                self.printer.reactor.on_wait = None
+                self.blocked(code, p)
+
     def test_file_replaced_while_parked_never_reaches_the_print(self):
         p = self.offered()
         self.lift()
@@ -864,6 +910,108 @@ class RestartTests(RecoveryCase):
                 # Nothing of the interrupted recovery is left for the next one.
                 self.boot()
                 self.assertEqual((self.codes(), self.phoenix.job["recovery"]), ([], None))
+
+    def test_shutdown_in_a_movement_never_records_a_height_that_was_not_reached(self):
+        below = [130., 100., 20.6]
+        cases = {"lifting": (below, ["lift_interrupted"]),
+                 "parking": ([130., 100., 25.6], ["z_unheld"]), "returning": (below, ["lift_interrupted"])}
+        for stage, (assumed, codes) in cases.items():
+            with self.subTest(stage=stage):
+                self.setUp()
+                self.offered()
+                if stage == "returning":
+                    self.lift()
+                    self.run_recovery("HEAT")
+                    self.shut_down_during(stage)
+                    self.send("RESUME")
+                else:
+                    self.shut_down_during(stage)
+                    self.send("RECOVER", MODE="AUTO", CONFIRM=1)
+                moves = len(self.printer.toolhead.moves)
+                self.tick(60.)
+                self.assertTrue(self.phoenix.shutdown_seen)
+                self.assertEqual(len(self.printer.toolhead.moves), moves + (2 if stage == "parking" else 1))
+                self.assertFalse(self.printer.sd.active)
+                self.boot()
+                self.assertEqual((self.phoenix.get_status(0)["assumed_position"], self.codes()), (assumed, codes))
+
+    def test_shutdown_while_the_timer_waits_for_the_lock_moves_nothing(self):
+        self.offered()
+        mutex = self.printer.gcode.mutex
+        mutex.locked, mutex.on_wait = True, self.phoenix._shutdown
+        self.send("RECOVER", MODE="AUTO", CONFIRM=1)
+        self.tick(60.)
+        self.assertEqual((self.printer.toolhead.moves, self.printer.toolhead.set_positions), ([], []))
+
+    def test_shutdown_while_the_stage_is_saved_moves_no_further(self):
+        self.offered()
+        self.printer.reactor.on_wait = lambda: (
+            self.phoenix.recovery.stage == "homing" and self.phoenix._shutdown())
+        self.send("RECOVER", MODE="AUTO", CONFIRM=1)
+        self.tick(60.)
+        self.assertEqual(len(self.printer.toolhead.moves), 1)
+        self.printer.reactor.on_wait = None
+        self.boot()
+        self.assertEqual(self.phoenix.get_status(0)["assumed_position"], [130., 100., 25.6])
+
+    def test_head_position_is_noted_only_at_rest_and_never_after_a_shutdown(self):
+        self.offered()
+        self.lift()
+        toolhead = self.printer.toolhead
+        toolhead.position[:3], toolhead.queued_motion = [50., 60., 90.], 3.
+        self.tick(1.)
+        self.assertEqual(self.phoenix.job["paused_position"][:3], [10., 10., 25.6])
+        toolhead.queued_motion = 0.
+        self.tick(1.)
+        self.assertEqual(self.phoenix.job["paused_position"][:3], [50., 60., 90.])
+        self.phoenix._shutdown()
+        toolhead.position[2] = 120.
+        self.tick(1.)
+        self.phoenix._motor_off()
+        self.assertEqual(self.boot().get_status(0)["assumed_position"], [50., 60., 90.])
+
+    def test_paused_head_is_noted_only_at_rest(self):
+        p = self.printing()
+        self.printer.stats["state"] = "paused"
+        toolhead = self.printer.toolhead
+        toolhead.position, toolhead.queued_motion = [240., 240., 40.6, 50.], 2.
+        p._sample(100.)
+        self.assertIsNone(p.job.get("paused_position"))
+        toolhead.queued_motion = 0.
+        p._sample(100.5)
+        self.assertEqual(p.job["paused_position"], [240., 240., 40.6, 50.])
+
+    def test_sample_during_a_discard_does_not_bring_the_print_back(self):
+        p = self.offered()
+        self.lift()
+
+        def sampled():
+            self.printer.toolhead.position[0] += 1.  # Something new to save.
+            p._sample(200.)
+        self.printer.reactor.on_wait = sampled
+        self.send("DISCARD", CONFIRM=1)
+        self.printer.reactor.on_wait = None
+        p.writer.drain()
+        self.assertEqual(Journal(self.root / "state").load()["phase"], "discarded")
+
+    def test_discard_during_an_inspection_ends_it(self):
+        p = self.offered()
+        self.printer.toolhead.homed_axes = "xyz"
+        p.recovery.inspect_soon()
+
+        def discarded():
+            self.printer.reactor.on_wait = None
+            self.send("DISCARD", CONFIRM=1)
+        self.printer.reactor.on_wait = discarded
+        with self.assertNoErrors():
+            p._sample(200.)
+        p.writer.drain()
+        self.assertEqual(Journal(self.root / "state").load()["phase"], "discarded")
+
+    @contextlib.contextmanager
+    def assertNoErrors(self):
+        with self.assertRaises(AssertionError), self.assertLogs(level="ERROR"):
+            yield
 
     def test_unknown_xy_is_a_warning_when_it_cannot_be_homed(self):
         self.config.values["home_xy"] = False
