@@ -127,8 +127,8 @@ class Recovery:
 
     def autopilot_reason(self):
         """Why Auto pilot is not offered; None when it is."""
-        if self.stop is not None:
-            return self.stop.text
+        if self.blocker:
+            return self.blocker["text"]
         if not self.inspected:
             return "Phoenix is still checking the saved print."
         return next(iter(self.position_warnings()), None)

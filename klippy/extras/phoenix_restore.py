@@ -49,8 +49,9 @@ class PrintState:
         return [name for name in names if self.printer.lookup_object(name, None) is None]
 
     def restore_process(self, point):
-        self._try("state_partial", RESTORE_FAILED % "pressure advance", "SET_PRESSURE_ADVANCE ADVANCE=%.9f SMOOTH_TIME=%.9f" % (
-            point["pressure_advance"], point["smooth_time"]))
+        self._try("state_partial", RESTORE_FAILED % "pressure advance",
+                  "SET_PRESSURE_ADVANCE ADVANCE=%.9f SMOOTH_TIME=%.9f" % (
+                      point["pressure_advance"], point["smooth_time"]))
         options = {"max_velocity": "VELOCITY", "max_accel": "ACCEL",
                    "square_corner_velocity": "SQUARE_CORNER_VELOCITY",
                    "minimum_cruise_ratio": "MINIMUM_CRUISE_RATIO",
@@ -77,7 +78,8 @@ class PrintState:
         is exact. Plain Python, so it can run on a worker."""
         saved = self._mesh(point)
         if saved is None or not saved.get("mesh_params"):
-            has_mesh = saved is None or saved.get("profile_name") or saved.get("mesh_matrix")
+            # Klipper reports a mesh that is not there as [[]].
+            has_mesh = saved is None or saved.get("profile_name") or any(saved.get("mesh_matrix") or ())
             return None, not has_mesh
         try:
             return self._rebuild(saved), True
@@ -101,8 +103,7 @@ class PrintState:
         # Keep the zero-reference shift and the full precision of the record.
         mesh.mesh_matrix = copy.deepcopy(grid)
         # Records of 0.4.11 also carry the rounded matrices that Klipper reports.
-        rebuilt = {"mesh_params": mesh.get_mesh_params(), "raw_probed_matrix": mesh.probed_matrix,
-                   "raw_mesh_matrix": mesh.mesh_matrix, "probed_matrix": mesh.get_probed_matrix(),
+        rebuilt = {"mesh_params": mesh.get_mesh_params(), "probed_matrix": mesh.get_probed_matrix(),
                    "mesh_matrix": mesh.get_mesh_matrix()}
         for key, value in rebuilt.items():
             if key in saved and digest(value) != digest(saved[key]):

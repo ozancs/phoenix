@@ -126,6 +126,7 @@ class MeshRecoveryTests(unittest.TestCase):
 
     def test_print_without_a_mesh_clears_a_mesh_left_by_a_macro(self):
         bed = self.bed(None)
-        self.adapter.interrupted()
+        p = self.adapter.interrupted()
+        p.job["checkpoints"][-1]["mesh"].update(profile_name="", mesh_matrix=[[]], probed_matrix=[[]])
         self.assertNotIn("mesh_not_exact", self.restore())
         self.assertEqual(bed.installed, [None, None])
