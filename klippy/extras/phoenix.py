@@ -207,7 +207,10 @@ class Phoenix:
             if job and job.get("phase") in ("recording", "blocked"):
                 self.job = job
                 if job["phase"] == "blocked" or self.journal.fence.exists():
+                    # Whether it had lifted the nozzle is unknown.
                     job.update(phase="recording", recovery={"stage": "lifting"})
+                    self.journal.save(job)
+                    self.journal.clear_fence()
                 self._offer_recovery("unclean_shutdown")
             self.event("ready")
         except Exception as exc:

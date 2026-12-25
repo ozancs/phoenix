@@ -315,7 +315,8 @@ class Recovery:
             self.phoenix.check_supported()
             mesh, exact = run_disk_task(self.reactor, lambda: self._read_disk(point))
             plan = self._make_plan()
-            warnings = self._find_warnings(point, plan, exact)
+            warnings = self._find_position_warnings(plan)
+            warnings.update(self._find_other_warnings(point, plan, exact))
         except HardStop as exc:
             stop = exc
         except OSError as exc:
@@ -382,8 +383,8 @@ class Recovery:
                 position[index], source[axis] = live[index], "live"
         return position, source
 
-    def _find_warnings(self, point, plan, mesh_exact):
-        """Everything worth knowing that does not prevent the recovery."""
+    def _find_other_warnings(self, point, plan, mesh_exact):
+        """What cannot be restored, and what has changed since the print."""
         found = {}
         saved, now = self.job.get("motion_config"), motion_settings(self.phoenix.settings())
         if saved is None:
@@ -409,12 +410,15 @@ class Recovery:
         if not self.phoenix.profile_ready:
             found["no_park_point"] = ("No park point is saved. The head stays where it is after the "
                                       "lift; heat and clean the nozzle there.")
-        self._warn_position(found, plan)
+        if plan["clearance_reduced"]:
+            found["clearance_reduced"] = ("Close to the top of the Z travel: the nozzle passes only "
+                                          "%.1f mm above the print." % plan["clearance"])
         found.update((code, RECORDED_WARNINGS[code]) for code in point.get("warnings", ())
                      if code in RECORDED_WARNINGS)
         return found
 
-    def _warn_position(self, found, plan):
+    def _find_position_warnings(self, plan):
+        found = {}
         source, left_in = plan["position_source"], (self.job.get("recovery") or {}).get("stage")
         self.route, reason = self.phoenix.homing.choose(plan["lift"] + [0.])
         if self.route is None:
@@ -431,9 +435,7 @@ class Recovery:
             found["z_unheld"] = ("The motors were off while the nozzle was above the print. If the "
                                  "gantry or the bed sank meanwhile, the print continues too low or too "
                                  "high.")
-        if plan["clearance_reduced"]:
-            found["clearance_reduced"] = ("Close to the top of the Z travel: the nozzle passes only "
-                                          "%.1f mm above the print." % plan["clearance"])
+        return found
 
     # ---- the timer ----
 

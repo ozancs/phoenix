@@ -45,22 +45,22 @@ class PrintState:
                 if value and self.printer.lookup_object(name, None) is not None]
 
     def missing_accessories(self, point):
-        names = list(self._extra_heaters(point)) + list(point["fans"])
+        names = list(self._extra_heaters(point)) + list(point.get("fans", ()))
         return [name for name in names if self.printer.lookup_object(name, None) is None]
 
     def restore_process(self, point):
         self._try("state_partial", RESTORE_FAILED % "pressure advance",
                   "SET_PRESSURE_ADVANCE ADVANCE=%.9f SMOOTH_TIME=%.9f" % (
-                      point["pressure_advance"], point["smooth_time"]))
+                      point.get("pressure_advance", 0.), point.get("smooth_time", 0.04)))
         options = {"max_velocity": "VELOCITY", "max_accel": "ACCEL",
                    "square_corner_velocity": "SQUARE_CORNER_VELOCITY",
                    "minimum_cruise_ratio": "MINIMUM_CRUISE_RATIO",
                    "max_accel_to_decel": "ACCEL_TO_DECEL"}
         limits = " ".join("%s=%.9f" % (options[key], value)
-                          for key, value in point["motion_limits"].items())
+                          for key, value in point.get("motion_limits", {}).items())
         if limits:
             self._try("state_partial", RESTORE_FAILED % "velocity limits", "SET_VELOCITY_LIMIT " + limits)
-        for name, value in point["fans"].items():
+        for name, value in point.get("fans", {}).items():
             if self.printer.lookup_object(name, None) is None:
                 continue
             script = ("M106 S%.6f" % (value * 255.) if name == "fan"

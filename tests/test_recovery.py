@@ -916,6 +916,8 @@ class RestartTests(RecoveryCase):
                 self.lift()
                 self.run_recovery("HEAT", "RESUME")
                 self.assertEqual(self.phoenix.phase, "recording")
+                self.boot()
+                self.assertEqual(self.codes(), [])
 
 
 class ErrorPrintTests(RecoveryCase):
@@ -1099,6 +1101,15 @@ class PromptTests(RecoveryCase):
         self.press("Yes")
         self.assertEqual(p.phase, "idle")
         self.assertEqual(self.printer.gcode.lines[-1], "// action:prompt_end")
+
+    def test_lift_button_does_not_promise_homing_that_will_not_happen(self):
+        p = self.offered()
+        p.cmd_HOME_XY(Command(MODE="OFF", CONFIRM=1))
+        self.tick(1.)
+        self.send("CHECK", ITEM="part_attached", VALUE=1)
+        self.send("CHECK", ITEM="path_clear", VALUE=1, REFRESH=1)
+        self.assertTrue(any("Lift and park|" in line for line in self.screen()))
+        self.assertFalse(any("Lift and home" in line for line in self.screen()))
 
     def test_other_resume_points(self):
         p = self.offered()

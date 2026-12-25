@@ -12,7 +12,7 @@ CHECK_TEXT = {"part_attached": "The part is still stuck to the bed",
               "path_clear": "Nothing is in the way of the toolhead"}
 STAGE_TEXT = {
     "checks": "Look at the printer and confirm both points.",
-    "ready": "Lift the nozzle off the part, home X and Y and move to the park point. Z is not homed.",
+    "ready": "Next: lift the nozzle off the part, home X and Y and move to the park point. Z is not homed.",
     "warming": "Warming the nozzle to %(release).0f C so that it comes free of the part.",
     "lifting": "Lifting the nozzle off the part.",
     "homing": "Homing X and Y.",
@@ -24,6 +24,8 @@ STAGE_TEXT = {
     "countdown": "Pick off any ooze with tweezers. Printing starts in %(countdown)s s.",
     "returning": "Returning to the print.",
 }
+NO_HOMING_LABEL = "Lift and park"
+NO_HOMING_TEXT = "Next: lift the nozzle off the part and move to the park point. X and Y are not homed."
 AUTO_HEATED_TEXT = "The printer is hot. Phoenix waits a moment, then counts down."
 # Action, label, command. The order is the order of the steps.
 ACTIONS = (("lift", "Lift and home", "PHOENIX_LIFT"),
@@ -103,7 +105,11 @@ def _points(recovery, selectable):
 def _stage(recovery, can):
     stage = recovery.stage
     values = {"release": recovery.release_temp(), "countdown": recovery.countdown}
-    line = AUTO_HEATED_TEXT if recovery.mode == "auto" and stage == "heated" else STAGE_TEXT[stage] % values
+    line, labels = STAGE_TEXT[stage] % values, {}
+    if recovery.mode == "auto" and stage == "heated":
+        line = AUTO_HEATED_TEXT
+    elif stage == "ready" and recovery.home_mode == "off":
+        line, labels = NO_HOMING_TEXT, {"lift": NO_HOMING_LABEL}
     lines = [text(line)]
     lines += [text(warning) for warning in recovery.position_warnings()]
     if stage in ("checks", "ready"):
@@ -111,7 +117,7 @@ def _stage(recovery, can):
                          "PHOENIX_CHECK ITEM=%s VALUE=%d REFRESH=1" % (name, not checked),
                          "success" if checked else "secondary")
                   for name, checked in recovery.checks.items()]
-    lines += [button(label, command + " REFRESH=1",
+    lines += [button(labels.get(action, label), command + " REFRESH=1",
                      "primary" if NEXT_COMMAND.get(stage) == command else "secondary")
               for action, label, command in ACTIONS if can[action]]
     return lines
