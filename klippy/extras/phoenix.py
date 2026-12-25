@@ -14,9 +14,8 @@ import time
 import uuid
 
 from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, digest,
-                           demo_plan, recovery_plan, verify_file, capture_motion_evidence,
-                           assess_evidence, run_disk_task, initialize_recording, motion_settings,
-                           without_tracks)
+                           demo_plan, recovery_plan, verify_file, run_disk_task,
+                           initialize_recording, motion_settings)
 
 VERSION = "0.4.19"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -119,7 +118,6 @@ class Phoenix:
         self.revision = 0
         self.busy = False
         self.demo = {"phase": "off"}
-        self.session_id = uuid.uuid4().hex
         self.validation_issue = None
         self.ready = False
         self.home_xy_cache = None
@@ -925,8 +923,6 @@ class Phoenix:
         extruder = self._status("extruder")
         limits = self.toolhead.get_status(self.reactor.monotonic())
         gcode_position = list(self.move.get_status()["gcode_position"])[:4]
-        evidence = capture_motion_evidence(self.printer, self.reactor.monotonic())
-        evidence["session_id"] = self.session_id
         return {
             "id": uuid.uuid4().hex[:12], "saved_at": time.time(),
             "offset": self.vsd.file_position, "machine_position": machine[:4],
@@ -935,7 +931,6 @@ class Phoenix:
             "z_above_layer": None if self.layer_z is None else gcode_position[2] - self.layer_z,
             "position_kind": "commanded_not_measured", "mesh_id": self._mesh_record()[0],
             "corrections": corrections, "warnings": warnings,
-            "motion_evidence": evidence,
             "extruder_target": extruder.get("target", 0.),
             "bed_target": self._status("heater_bed").get("target", 0.),
             "heaters": heaters,
@@ -1061,8 +1056,7 @@ class Phoenix:
         if points and (points[-1]["offset"] == snapshot["offset"] or len(points) > 1 and abs(
                 points[-1]["saved_at"] - points[-2]["saved_at"]) < HISTORY_SPACING):
             points = points[:-1]
-        points = [without_tracks(point) for point in points] + [snapshot]
-        job["checkpoints"] = points[-self.history_size:]
+        job["checkpoints"] = (points + [snapshot])[-self.history_size:]
         used = {point.get("mesh_id") for point in job["checkpoints"]}
         meshes = dict(job.get("meshes", {}), **{snapshot["mesh_id"]: self._mesh_record()[1]})
         job["meshes"] = {key: value for key, value in meshes.items() if key in used}
@@ -1357,33 +1351,24 @@ class Phoenix:
         return " ".join(RECORDING_WARNINGS[code] for code in self.job.get("warnings", [])) or None
 
     def _analysis(self):
+        """What a recovery starts from. Everything here is commanded, nothing is measured."""
         points = self.job.get("checkpoints", []) if self.job else []
         latest = points[-1] if points else None
-        motion = latest.get("motion_evidence", {}) if latest else {}
-        decision = assess_evidence({"no_valid_checkpoint": self.phase in ("detected", "blocked") and not points,
-                                    "storage_failed": bool(self.writer and self.writer.error),
-                                    "state_unsupported": self.phase == "blocked" or bool(self.validation_issue)})
-        return {"schema": 1, "confidence": decision, "applicable": bool(points) or self.phase == "blocked",
+        return {"schema": 2, "applicable": bool(points),
                 "last_checkpoint": ({"id": latest["id"], "saved_at": latest["saved_at"],
                                      "offset": latest["offset"]} if latest else None),
                 "assumed_position": self._assumed_position() if latest else None,
-                "estimated_stop_position": None, "physical_error_bounds_mm": None,
-                "stop_time_known": False,
-                "motion_recorded": bool(motion.get("tracks")),
-                "motion_capture_error": motion.get("unavailable"),
-                "validation_error": self.validation_issue,
-                "candidate_resume_offset": points[-1-self.selected]["offset"] if points else None,
-                "summary": ("No interrupted-print evidence." if not latest else
-                            "Checkpoint position is commanded, not measured. The outage time and physical error bounds are unknown. Manual verification is required."),
-                "risks": ["queued_motion", "unrecorded_tail", "unmeasured_axis_motion",
-                          "z_hop", "pressure_advance_and_nozzle_pressure", "replayed_or_missing_extrusion"]}
+                "candidate_resume_offset": points[-1-self.selected]["offset"] if latest else None}
 
     def cmd_ANALYZE(self, gcmd):
         analysis = self._analysis()
         if gcmd.get_int("DETAILS", 0):
             gcmd.respond_info(json.dumps(analysis, indent=2))
+        elif analysis["applicable"]:
+            gcmd.respond_info("Phoenix: head assumed at X=%.2f Y=%.2f Z=%.2f (commanded, not measured)."
+                              % tuple(analysis["assumed_position"][:3]))
         else:
-            gcmd.respond_info("Phoenix: %s. %s" % (analysis["confidence"]["class"], analysis["summary"]))
+            gcmd.respond_info("Phoenix: no saved print.")
 
     def cmd_STATUS(self, gcmd):
         if gcmd.get_int("DETAILS", 0):
@@ -1446,8 +1431,6 @@ class Phoenix:
 
     def _validate_recovery_state(self):
         self._check_supported()
-        if self._analysis()["confidence"]["class"] == "unsafe":
-            raise ValueError("Recovery evidence is unsafe. Inspect PHOENIX_ANALYZE before continuing.")
         if self.vsd.is_active() or self._status("print_stats").get("state") == "paused":
             raise ValueError("Another print is active or paused")
         changes = self._motion_config_changes()
@@ -1980,10 +1963,8 @@ class Phoenix:
                 send("text The print was paused when it stopped; Phoenix starts from the paused head position.")
             send("text " + PREPARE_TEXT[self._home_xy_mode()])
             send("text Saved positions are estimates; Z-hop and queued moves may differ.")
-            analysis = self._analysis()
-            send("text Recovery confidence: " + analysis["confidence"]["class"] + ". Physical position error is unknown; no automatic resume.")
-            if analysis["validation_error"]:
-                send("text " + analysis["validation_error"])
+            if self.validation_issue:
+                send("text " + self.validation_issue)
             choices = [i for i in range(len(points)) if self._selectable(points[-1], points[-1-i])][:4]
             if len(choices) > 1:
                 send("text Resume from (same layer only):")

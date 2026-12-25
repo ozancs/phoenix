@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import random
-from klippy.extras.phoenix_core import infer_homing_origin
+from research.evidence import infer_homing_origin
 from research.simulate import quantiles
 
 

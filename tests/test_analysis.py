@@ -1,15 +1,12 @@
-import copy
 import json
-import math
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from klippy.extras.phoenix_core import (Journal, assess_evidence, capture_motion_evidence,
-                                       infer_homing_origin, match_segments, phase_position,
-                                       trajectory_envelope, verify_file, file_identity, canonical, digest)
+from klippy.extras.phoenix_core import Journal, verify_file, file_identity, canonical, digest
+from research.evidence import (assess_evidence, infer_homing_origin, match_segments, phase_position,
+                               trajectory_envelope)
 from research.gcode_index import index_gcode
 import test_adapter
 from test_adapter import Command
@@ -131,74 +128,20 @@ class AnalysisTests(unittest.TestCase):
             (Path(directory)/"journal-0.json").write_bytes(canonical({"body": body, "sha256": digest(body)}))
             self.assertEqual(Journal(directory).load()["checkpoints"], [1])
 
-    def test_capture_failure_is_explicit_not_a_physical_position(self):
-        printer = SimpleNamespace(lookup_object=lambda name, default: None)
-        result = capture_motion_evidence(printer, 100)
-        self.assertIn("unavailable", result)
-        self.assertFalse(result["stop_time_known"])
-
-    def test_capture_bounded_copy_from_c_objects(self):
-        row = SimpleNamespace(print_time=9., move_t=2., start_v=1., accel=0.,
-                              start_x=0., start_y=0., start_z=0., x_r=1., y_r=0., z_r=0.)
-        ffi = SimpleNamespace(new=lambda decl: [row]*128)
-        calls = []
-        lib = SimpleNamespace(trapq_extract_old=lambda trap, data, count, low, high:
-                              calls.append(count) or 1)
-        objects = {"motion_report": SimpleNamespace(dtrapqs={"toolhead": SimpleNamespace(trapq=object())}),
-                   "mcu": SimpleNamespace(estimated_print_time=lambda t: 10.)}
-        printer = SimpleNamespace(lookup_object=lambda name, default: objects.get(name, default))
-        with patch.dict("sys.modules", {"chelper": SimpleNamespace(get_ffi=lambda: (ffi, lib))}):
-            result = capture_motion_evidence(printer, 100)
-        row.start_x = 99.
-        self.assertEqual(result["tracks"]["toolhead"]["phases"][0]["start"][0], 0.)
-        self.assertEqual(calls, [32])
-        self.assertIsNone(result["clock_error_bound"])
-
-
 class AnalysisAdapterTests(unittest.TestCase):
     setUp = test_adapter.AdapterTests.setUp
     interrupted = test_adapter.AdapterTests.interrupted
 
-    def test_analyze_is_read_only_and_never_claims_measured_position(self):
-        self.printer.sd.from_sd = True
-        self.phoenix.cmd_START(Command())
-        self.phoenix.job["checkpoints"].append(self.phoenix._snapshot())
-        cmd = Command(DETAILS=1)
-        before = list(self.printer.gcode.commands)
+    def test_analyze_is_read_only_and_shows_where_a_recovery_starts(self):
+        cmd = Command()
         self.phoenix.cmd_ANALYZE(cmd)
-        analysis = json.loads(cmd.messages[-1])
-        self.assertEqual(analysis["confidence"]["class"], "uncertain")
-        self.assertIsNone(analysis["estimated_stop_position"])
-        self.assertEqual(self.printer.gcode.commands, before)
-        self.assertEqual(self.printer.toolhead.moves, [])
-
-    def test_missing_motion_api_does_not_break_checkpoint(self):
-        snapshot = self.phoenix._snapshot()
-        self.assertIn("unavailable", snapshot["motion_evidence"])
-        self.assertEqual(snapshot["offset"], self.printer.sd.file_position)
-
-    def test_rejected_file_visible_as_unsafe_without_motion(self):
         p = self.interrupted()
-        self.printer.sd.path.write_bytes(b"G1 X99\n")
-        with self.assertRaisesRegex(ValueError, "changed"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(p._analysis()["confidence"]["class"], "unsafe")
-        self.assertIn("changed", p._analysis()["validation_error"])
+        p.cmd_ANALYZE(cmd)
+        cmd.params["DETAILS"] = 1
+        p.cmd_ANALYZE(cmd)
+        self.assertIn("no saved print", cmd.messages[0])
+        self.assertIn("not measured", cmd.messages[1])
+        analysis = json.loads(cmd.messages[2])
+        self.assertEqual(analysis["assumed_position"][:3], [130., 100., 20.6])
+        self.assertEqual(analysis["candidate_resume_offset"], 20)
         self.assertEqual(self.printer.toolhead.moves, [])
-
-    def test_raw_tracks_are_pruned_only_from_older_checkpoints(self):
-        p = self.interrupted()
-        p.active, self.printer.sd.active = True, True
-        p.job["checkpoints"][0]["motion_evidence"] = {"tracks": {"toolhead": {}}, "session_id": "old"}
-        p._sample(100.)
-        p.writer.flush()
-        old = p.job["checkpoints"][0]["motion_evidence"]
-        self.assertNotIn("tracks", old)
-        self.assertTrue(old["tracks_pruned"])
-        self.assertEqual(old["session_id"], "old")
-
-    def test_terminal_journal_does_not_show_unsafe_recovery(self):
-        self.phoenix.job = {"phase": "complete", "checkpoints": []}
-        self.phoenix.phase = "idle"
-        self.assertFalse(self.phoenix._analysis()["applicable"])
-        self.assertNotEqual(self.phoenix._analysis()["confidence"]["class"], "unsafe")

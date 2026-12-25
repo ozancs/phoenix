@@ -12,7 +12,7 @@ from pathlib import Path
 import random
 import subprocess
 
-from klippy.extras.phoenix_core import trajectory_envelope, match_segments, assess_evidence
+from research.evidence import trajectory_envelope, match_segments, assess_evidence
 from research.gcode_index import index_gcode
 from research.planner import plan, ground_truth
 

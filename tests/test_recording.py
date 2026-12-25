@@ -195,16 +195,6 @@ class RecordingTests(unittest.TestCase):
         p.writer.drain()
         self.assertEqual([point["saved_at"] for point in self.saved()["checkpoints"]][-1], 1099.5)
 
-    def test_recorded_points_are_never_edited_after_the_hand_over(self):
-        p = self.printing()
-        with patch("klippy.extras.phoenix.capture_motion_evidence", lambda *a: {"tracks": {"toolhead": {}}}):
-            self.sample()
-            first = p.job["checkpoints"][0]
-            self.sample()
-        self.assertIn("tracks", first["motion_evidence"])
-        self.assertNotIn("tracks", p.job["checkpoints"][0]["motion_evidence"])
-        self.assertIn("tracks", p.job["checkpoints"][1]["motion_evidence"])
-
     def test_power_cut_offers_the_newest_checkpoint(self):
         p = self.printing()
         self.sample()
