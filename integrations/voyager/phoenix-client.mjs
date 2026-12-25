@@ -7,18 +7,6 @@ export const CHECKS = Object.freeze([
 ]);
 export const RECOVERY_CHECKS = Object.freeze(['part_attached', 'path_clear']);
 
-export function parsePhoenixEvent(line) {
-  const prefix = '// phoenix:event ';
-  if (typeof line !== 'string' || !line.startsWith(prefix) || line.length > 4096) return null;
-  try {
-    const event = JSON.parse(line.slice(prefix.length));
-    return event?.api_version === 1 && typeof event.event === 'string'
-      && typeof event.phase === 'string' ? event : null;
-  } catch {
-    return null;
-  }
-}
-
 export function checkCommand(item, checked) {
   if (![...CHECKS, ...RECOVERY_CHECKS].includes(item) || typeof checked !== 'boolean') throw new Error('Invalid checklist input');
   return `PHOENIX_CHECK ITEM=${item} VALUE=${checked ? 1 : 0}`;

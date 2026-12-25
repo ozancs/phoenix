@@ -903,7 +903,7 @@ class Phoenix:
             "gcode_position": gcode_position,
             "gcode_state": self.save_gcode_state(), "layer_z": self.layer_z,
             "z_above_layer": None if self.layer_z is None else gcode_position[2] - self.layer_z,
-            "position_kind": "commanded_not_measured", "mesh_id": self._mesh_record()[0],
+            "mesh_id": self._mesh_record()[0],
             "corrections": corrections, "warnings": warnings,
             "extruder_target": extruder.get("target", 0.),
             "bed_target": self.object_status("heater_bed").get("target", 0.),
@@ -957,7 +957,7 @@ class Phoenix:
             self._finish(state)
             return self.interval
         if state == "error":
-            self._print_failed()
+            self._offer_recovery("print_error")
             return self.interval
         if self._file_replaced():
             self._finish("file_changed")
@@ -1006,9 +1006,6 @@ class Phoenix:
         current = getattr(self.vsd, "current_file", None)
         return (self.active_file is not None and current is not None
                 and current is not self.active_file)
-
-    def _print_failed(self):
-        self._offer_recovery("print_error")
 
     def _record_again(self):
         """The file goes on after an error (M24): it is the running print again."""
@@ -1186,7 +1183,7 @@ class Phoenix:
         path, root = self.vsd.file_path(), self.vsd.sdcard_dirname
         settings = copy.deepcopy(self.settings())
         metadata = {"id": uuid.uuid4().hex, "phase": "recording", "checkpoints": [],
-                    "started_at": time.time(), "version": VERSION}
+                    "version": VERSION}
         self.active, self.busy, self.state = False, True, "starting"
         self._drop_recovery()
         self.demo = {"phase": "off"}

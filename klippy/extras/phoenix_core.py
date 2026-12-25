@@ -349,7 +349,7 @@ def run_disk_task(reactor, task):
             outcome = (None, exc)
         reactor.async_complete(completion, outcome)
 
-    threading.Thread(target=work, name="phoenix-startup-io", daemon=True).start()
+    threading.Thread(target=work, name="phoenix-disk", daemon=True).start()
     result, error = completion.wait()
     if error is not None:
         raise error

@@ -74,7 +74,7 @@ class PrintIsolationTests(unittest.TestCase):
         with patch.object(p.journal, "terminal", terminal), \
              patch.object(self.printer.toolhead, "wait_moves", side_effect=AssertionError("motion drain")):
             self.printer.gcode.handlers["PHOENIX_END"](Command())
-        self.assertEqual(trace, ["phoenix-startup-io"])
+        self.assertEqual(trace, ["phoenix-disk"])
         self.assertEqual(p.phase, "idle")
 
     def test_capture_does_not_dispatch_gcode_or_command_error_events(self):

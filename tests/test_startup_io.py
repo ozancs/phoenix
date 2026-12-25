@@ -50,7 +50,7 @@ class StartupIOTests(unittest.TestCase):
         with patch.object(core, "file_identity", hash_file), patch.object(core.os, "fsync", sync), patch.object(p.writer, "drain", drain):
             p.cmd_START(Command())
         self.assertTrue(callbacks)
-        self.assertTrue(all(name == "phoenix-startup-io" for _, name in trace))
+        self.assertTrue(all(name == "phoenix-disk" for _, name in trace))
         self.assertEqual({stage for stage, _ in trace}, {"hash", "fsync", "drain"})
         self.assertEqual(p.phase, "recording")
         self.assertEqual(p.journal.load()["id"], p.job["id"])

@@ -1,15 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CHECKS, parsePhoenixEvent, checkCommand, selectCommand, createAlertObserver,
+import { CHECKS, checkCommand, selectCommand, createAlertObserver,
   canPrepare, prepareCommand, recoverCommand, stageCommand, primeCommand, resumeCommand,
   setupProfileCommand } from '../integrations/voyager/phoenix-client.mjs';
 
-test('malformed/unrelated/future-version events are ignored', () => {
-  for (const line of [null, 'hello', '// phoenix:event {', '// phoenix:event {"api_version":2}']) {
-    assert.equal(parsePhoenixEvent(line), null);
-  }
-  assert.equal(parsePhoenixEvent('// phoenix:event {"api_version":1,"event":"ready","phase":"detected"}').phase, 'detected');
-});
 test('command builders refuse injected strings and invalid indexes', () => {
   assert.throws(() => checkCommand('bed_attached\nG28', true));
   assert.throws(() => checkCommand('bed_attached', 'yes'));
