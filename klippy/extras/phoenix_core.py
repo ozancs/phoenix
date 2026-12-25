@@ -4,6 +4,7 @@ Copyright (C) 2026 Phoenix for Klipper contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -39,15 +40,22 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def file_identity(path, root):
-    path, root = Path(path).resolve(), Path(root).resolve()
-    relative = path.relative_to(root)
+@functools.lru_cache(maxsize=4)
+def _file_sha256(path, size, mtime_ns, inode):
+    """The last three only tell versions of a file apart. An unchanged one is read once:
+    the nozzle must not rest on the part while a large file is hashed again."""
     sha = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open(path, "rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             sha.update(block)
-    return {"relative_path": relative.as_posix(), "size": path.stat().st_size,
-            "sha256": sha.hexdigest()}
+    return sha.hexdigest()
+
+
+def file_identity(path, root):
+    path, root = Path(path).resolve(), Path(root).resolve()
+    info = path.stat()
+    return {"relative_path": path.relative_to(root).as_posix(), "size": info.st_size,
+            "sha256": _file_sha256(str(path), info.st_size, info.st_mtime_ns, info.st_ino)}
 
 
 def verify_file(identity, root, offset):
