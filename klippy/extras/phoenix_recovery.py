@@ -19,8 +19,7 @@ from .phoenix_restore import EXCLUSION_SKIPPED, PrintState
 BEFORE_LIFT = ("offer", "checks", "ready")
 PARKED = ("parked", "heated", "primed")
 MOVING = ("lifting", "homing", "parking", "returning")
-# Where a wait falls back to when it ends early.
-STEP_BACK = {"warming": "ready", "heating": "parked", "countdown": "heated"}
+WAITING = ("warming", "heating", "countdown")
 PHASES = {"offer": "detected", "checks": "detected", "ready": "detected",
           "warming": "preparing", "lifting": "preparing", "homing": "preparing",
           "parking": "preparing", "parked": "prepared", "heating": "heating",
@@ -67,6 +66,7 @@ class Recovery:
         self.inspected = False
         self.inspect_at = 0.
         self.unsaved = False  # The disk did not take the stage before the lift.
+        self.has_lock = False  # A motion block runs; until then Cancel and Discard win.
         self._start_over()
         self.timer = self.reactor.register_timer(self._tick)
 
@@ -106,7 +106,12 @@ class Recovery:
 
     @property
     def busy(self):
-        return self.stage in MOVING or self.priming
+        return self.has_lock and self.stage in MOVING or self.priming
+
+    @property
+    def off_the_print(self):
+        """The nozzle has left the print, or is leaving it now."""
+        return self.stage not in BEFORE_LIFT + ("warming",) and (self.stage != "lifting" or self.has_lock)
 
     @property
     def blocker(self):
@@ -138,17 +143,12 @@ class Recovery:
 
     def allowed(self):
         """What a person can press now."""
-        guided, free = self.mode != "auto", self.blocker is None and not self.priming
+        guided, free = self.mode != "auto", self.blocker is None and not self.busy
         hot = guided and self.stage in ("heated", "primed")
-        actions = {"recover": self.stage in BEFORE_LIFT, "lift": guided and self.stage == "ready",
+        actions = {"recover": self.stage in BEFORE_LIFT, "lift": self.stage == "ready",
                    "heat": guided and self.stage == "parked", "prime": hot, "resume": hot,
-                   "cancel": self._can_cancel()}
+                   "cancel": self._waiting() or self.stage in MOVING}
         return {name: free and value for name, value in actions.items()}
-
-    def _can_cancel(self):
-        if self.mode == "auto":
-            return self.stage not in BEFORE_LIFT + ("returning",)
-        return self.stage in STEP_BACK
 
     def status(self):
         reason = self.autopilot_reason()
@@ -274,7 +274,7 @@ class Recovery:
             self._start_heating()
 
     def cancel(self):
-        """End Auto pilot or the current wait. A movement that has started is finished."""
+        """End Auto pilot, the current wait or a movement that has not started."""
         if not self.allowed()["cancel"]:
             raise ValueError("There is nothing to cancel.")
         self.halt()
@@ -283,7 +283,10 @@ class Recovery:
     def halt(self):
         """Fall back to the last resting stage in Guided; heater targets stay."""
         self.mode, self.resume_when_heated, self.countdown = "guided", False, None
-        self.stage = STEP_BACK.get(self.stage, self.stage)
+        if self.stage in ("warming", "lifting"):
+            self.stage = "ready"
+        elif self.stage in WAITING + MOVING:
+            self.stage = self._parked_stage()
 
     def _parked_stage(self):
         if not self.heated:
@@ -445,19 +448,26 @@ class Recovery:
         try:
             if self._waiting():
                 self._advance()
-            if self.stage in ("lifting", "returning"):
+            motion = {"lifting": self._lift_home_park, "returning": self._return_and_resume}
+            if self.stage in motion:
                 with self.gcode.get_mutex():
-                    # A command or a new print may have come first.
-                    if self.stage == "lifting":
-                        self._lift_home_park()
-                    elif self.stage == "returning":
-                        self._return_and_resume()
+                    # A command, a new print or a shutdown may have come first.
+                    if self.stage in motion and not self.phoenix.shutdown_seen:
+                        self._run_motion(motion[self.stage])
         except Exception as exc:
             self._step_failed(exc)
         return self.reactor.monotonic() + STEP if self._waiting() else self.reactor.NEVER
 
+    def _run_motion(self, block):
+        self.has_lock = True
+        try:
+            self.phoenix.stage_changed(self.stage)  # It can no longer be cancelled.
+            block()
+        finally:
+            self.has_lock = False
+
     def _waiting(self):
-        return self.stage in STEP_BACK or (self.mode == "auto" and self.stage == "heated")
+        return self.stage in WAITING or (self.mode == "auto" and self.stage == "heated")
 
     def _advance(self):
         """Look at the wait of the current stage and move on when it is over."""
@@ -497,9 +507,7 @@ class Recovery:
         if self.stage in MOVING and self.stage != "returning":
             self._offer_again()
         elif self.stage in PHASES and self.stage not in BEFORE_LIFT:
-            self.stage = "ready" if self.stage == "warming" else self._parked_stage()
-            self.mode = "guided"
-        self.resume_when_heated, self.countdown = False, None
+            self.halt()
         self.error = str(exc)
         self.gcode.respond_raw("!! Phoenix: " + self.error)
         self.phoenix.stage_changed(self.stage)
@@ -521,9 +529,9 @@ class Recovery:
     def motors_off(self):
         """The axes are free. Before the lift nothing is lost, afterwards the recovery
         starts over from the height in the journal."""
-        if self.stage in BEFORE_LIFT + ("warming",) or self.stop is not None:
+        if not self.off_the_print or self.stop is not None:
             return
-        if self.stage not in MOVING:
+        if not self.busy:
             self.phoenix.note_head_position(list(self.toolhead.get_position())[:4])
         self._offer_again()
         self.error = "The motors were switched off. Start the recovery again."
@@ -531,10 +539,10 @@ class Recovery:
 
     def homing_begins(self, axes):
         """Stop a Z homing before it moves; the part is below the nozzle."""
-        if 2 not in axes or self.stage in BEFORE_LIFT + ("warming",):
+        if 2 not in axes or not self.off_the_print:
             return
         text = "Z homing is not allowed during Phoenix recovery."
-        if self.stage in MOVING:
+        if self.busy:
             self._block(HardStop("z_homing", text + " The homing routine of this printer tried it."))
         raise self.gcode.error(text)
 

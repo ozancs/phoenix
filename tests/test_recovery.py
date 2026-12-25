@@ -135,7 +135,7 @@ class GuidedTests(RecoveryCase):
         self.send("RESUME")
         self.assertEqual((self.r["stage"], p.phase), ("returning", "returning"))
         self.assertFalse(self.printer.sd.active)
-        self.assertEqual(self.pressable(), set())
+        self.assertEqual(self.pressable(), {"cancel"})  # The timer has not started it yet.
         self.tick()
         self.assertEqual((self.r["stage"], p.phase, self.r["blocker"]), ("resumed", "recording", None))
         self.assertIsNone(p.get_status(0)["error"])
@@ -322,18 +322,55 @@ class AutoPilotTests(RecoveryCase):
         for name in ("HEAT", "RESUME", "PRIME", "LIFT", "RECOVER"):
             self.refused("Auto pilot is running", name)
 
-    def test_cancel_during_the_movement_lets_it_finish(self):
-        self.offered()
-        toolhead, move = self.printer.toolhead, self.printer.toolhead.move
+    def test_nothing_can_be_pressed_during_a_movement(self):
+        p = self.offered()
+        toolhead, move, seen = self.printer.toolhead, self.printer.toolhead.move, []
 
-        def cancelled(position, speed):
-            self.phoenix.recovery.cancel()
-            toolhead.move = move
+        def moving(position, speed):
+            seen.append(self.r["stage"])
+            self.assertEqual((self.r["mode"], self.pressable()), ("auto", set()))
+            self.assertTrue(p.get_status(0)["busy"])
+            self.refused("still working", "CANCEL")
             move(position, speed)
-        toolhead.move = cancelled
+        toolhead.move = moving
         self.send("RECOVER", MODE="AUTO", CONFIRM=1)
         self.tick(60.)
-        self.assertEqual((self.r["mode"], self.r["stage"]), ("guided", "parked"))
+        self.assertEqual(seen, ["lifting", "parking"] + ["returning"] * 3)
+        self.assertEqual((self.r["mode"], self.r["stage"], self.pressable()), ("auto", "resumed", set()))
+
+    def test_cancel_and_discard_win_until_the_movement_has_started(self):
+        """The timer waits for the G-code lock while the command that holds it runs."""
+        for wait, first, command, stage in (
+                ("countdown", "RECOVER", "CANCEL", "heated"), ("countdown", "RECOVER", "DISCARD", None),
+                ("heated", "RESUME", "CANCEL", "heated"), ("warming", "RECOVER", "CANCEL", "ready"),
+                ("warming", "RECOVER", "DISCARD", None)):
+            with self.subTest(wait=wait, first=first, command=command):
+                self.setUp()
+                self.offered(slow=wait == "warming")
+                if first == "RESUME":
+                    self.lift()
+                    self.run_recovery("HEAT")
+                    self.send("RESUME")
+                else:
+                    self.send("RECOVER", MODE="AUTO", CONFIRM=1)
+                    while self.r["stage"] != wait:
+                        self.tick()
+                self.warm("extruder", 210.)
+                moves = len(self.printer.toolhead.moves)
+                mutex, pressed = self.printer.gcode.mutex, []
+                mutex.locked = True
+
+                def press():
+                    self.assertIn(self.r["stage"], ("lifting", "returning"))
+                    self.assertEqual((self.pressable(), self.phoenix.get_status(0)["busy"]), ({"cancel"}, False))
+                    pressed.append(command)
+                    self.send(command, CONFIRM=1)
+                mutex.on_wait = press
+                self.tick(30.)
+                self.assertEqual(pressed, [command])
+                self.assertEqual(len(self.printer.toolhead.moves), moves)
+                self.assertEqual(self.r and self.r["stage"], stage)
+                self.assertFalse(self.printer.sd.active)
 
     def test_switching_from_guided_before_the_lift(self):
         self.offered()
