@@ -102,7 +102,7 @@ class BatchFindingTests(unittest.TestCase):
 
     def z_stepper(self):
         stepper = ZStepper(self.printer.toolhead)
-        self.printer.toolhead.get_kinematics = lambda: SimpleNamespace(get_steppers=lambda: [stepper])
+        self.printer.toolhead.kinematics.get_steppers = lambda: [stepper]
         return stepper
 
     def test_exclusion_made_without_a_new_checkpoint_is_restored(self):

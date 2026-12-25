@@ -127,6 +127,41 @@ class ChooseTests(unittest.TestCase):
                 self.assertIsNone(route)
                 self.assertIn("because your homing macro %s and X/Y are sensorless" % why, reason)
 
+    def test_hidden_ways_down_are_not_vouched_for(self):
+        self.macro("_DOWN", "G1 Z{height}", height=60.)
+        self.macro("_READS", "G1 Z{printer['gcode_macro _DOWN'].height}")
+        self.printer.move.get_status = lambda *args: {
+            "gcode_position": LIFTED, "position": LIFTED, "absolute_coordinates": True}
+        cases = {
+            "variable": ("SET_GCODE_VARIABLE MACRO=_DOWN VARIABLE=height VALUE=3\n_DOWN", "moves Z down"),
+            "variable read from status": (
+                "SET_GCODE_VARIABLE MACRO=_DOWN VARIABLE=height VALUE=3\n_READS", "moves Z down"),
+            "offset": ("SET_GCODE_OFFSET Z=-20 MOVE=1", "moves Z with SET_GCODE_OFFSET"),
+            "adjusted offset": ("SET_GCODE_OFFSET Z_ADJUST=-20 MOVE=1", "moves Z with SET_GCODE_OFFSET"),
+            "offset, then a move": ("SET_GCODE_OFFSET Z=-20\nG1 Z30", "from an origin that it changed"),
+            "G92 Z": ("G92 Z100\nG1 Z90", "from an origin that it changed"),
+            "G92 alone": ("G92\nG1 Z0", "from an origin that it changed"),
+            "restore with a move": ("SAVE_GCODE_STATE NAME=a\nRESTORE_GCODE_STATE NAME=a MOVE=1",
+                                    "moves Z with RESTORE_GCODE_STATE"),
+            "origin from elsewhere": ("RESTORE_GCODE_STATE NAME=other\nG1 Z30", "from an origin that it changed"),
+        }
+        for name, (script, why) in cases.items():
+            with self.subTest(name=name):
+                self.override(script + "\nG28 X Y")
+                self.assertEqual(self.choose(SWITCHES), ("direct", None))
+                route, reason = self.choose(SENSORLESS)
+                self.assertIsNone(route)
+                self.assertIn(why, reason)
+
+    def test_the_same_commands_without_a_way_down_are_fine(self):
+        self.macro("_UP", "G1 Z{height}", height=3.)
+        for script in ("SET_GCODE_VARIABLE MACRO=_UP VARIABLE=height VALUE=60\n_UP",
+                       "SET_GCODE_OFFSET X=1 MOVE=1\nG1 Z30", "G92 E0\nG1 Z30", "G92 Z0\nG91\nG1 Z5",
+                       "SAVE_GCODE_STATE NAME=a\nG92 Z0\nRESTORE_GCODE_STATE NAME=a MOVE=0\nG1 Z30"):
+            with self.subTest(script=script):
+                self.override(script + "\nG28 X Y")
+                self.assertEqual(self.choose(), ("routine", None))
+
     def test_override_that_sets_z_is_never_run(self):
         self.override("G28 X Y", z=0.)
         self.assertEqual(self.choose(SWITCHES), ("direct", None))
@@ -154,6 +189,13 @@ class ChooseTests(unittest.TestCase):
     def test_one_sensorless_axis_is_enough_to_need_the_macro(self):
         self.override("G28")
         self.assertIsNone(self.choose(dict(SWITCHES, stepper_y=SENSORLESS["stepper_y"]))[0])
+
+    def test_kalico_can_home_without_a_switch_on_an_ordinary_pin(self):
+        self.override("G28")
+        sensorless = {"stepper_y": dict(SWITCHES["stepper_y"], use_sensorless_homing=True)}
+        self.assertIsNone(self.choose(dict(SWITCHES, **sensorless))[0])
+        sensorless["stepper_y"]["use_sensorless_homing"] = False
+        self.assertEqual(self.choose(dict(SWITCHES, **sensorless))[0], "direct")
 
     def test_custom_routine_is_checked_like_the_override(self):
         self.config.values["home_xy_gcode"] = "_HOME"
@@ -200,7 +242,7 @@ class SettingTests(unittest.TestCase):
         homed, routine = [], len(self.printer.gcode.commands)
         self.printer.objects["homing"] = SimpleNamespace(cmd_G28=lambda gcmd: homed.append(gcmd.params))
         self.printer.toolhead.position = list(LIFTED)
-        self.assertEqual(self.phoenix.homing.home("direct", LIFTED[2]), LIFTED[2])
+        self.assertEqual(self.phoenix.homing.home("direct", LIFTED[2], LIFTED[2]), LIFTED[2])
         self.assertEqual(homed, [{"X": "0", "Y": "0"}])
         self.assertEqual(len(self.printer.gcode.commands), routine)
 

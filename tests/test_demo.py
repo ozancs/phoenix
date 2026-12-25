@@ -260,6 +260,15 @@ class DemoTests(unittest.TestCase):
             self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1))
         self.assertEqual(self.phoenix.demo["phase"], "blocked")
 
+    def test_homing_routine_cannot_lower_the_nozzle_in_the_demo(self):
+        self.start()
+        self.checks()
+        origin = self.phoenix.demo["plan"]["origin"]
+        self.printer.gcode.on_command = lambda _: self.printer.toolhead.move(origin[:2] + [origin[2] - 1., 0.], 5.)
+        with self.assertRaisesRegex(ValueError, "tried to lower the nozzle"):
+            self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1))
+        self.assertEqual(self.printer.toolhead.position[2], self.phoenix.demo["plan"]["lift"][2])
+
     def test_setup_status_tracks_homing_then_saves_current_xy(self):
         self.printer.toolhead.homed_axes = ""
         self.assertFalse(self.phoenix.get_status(100.)["setup"]["can_use_current"])

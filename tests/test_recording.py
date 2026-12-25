@@ -134,9 +134,10 @@ class RecordingTests(unittest.TestCase):
             raise RuntimeError("offline")
         for code, name, obj, value in (
                 ("thermal_z", "z_thermal_adjust", thermal,
-                 {"adjust_enable": True, "temp_coeff": .01, "ref_temperature": 22., "z_adjust_mm": .05}),
-                ("bed_tilt", "bed_tilt", tilt, {"x": .001, "y": 0., "z": 0.}),
-                ("mesh_offset", "bed_mesh", mesh, {"x": 1., "y": 0., "fade": .2}),
+                 {"z_thermal_adjust": {"adjust_enable": True, "temp_coeff": .01, "ref_temperature": 22.,
+                                       "z_adjust_mm": .05}}),
+                ("bed_tilt", "bed_tilt", tilt, None),
+                ("mesh_offset", "bed_mesh", mesh, None),
                 ("accessory_unreadable", "fan_generic case", SimpleNamespace(get_status=broken), None)):
             with self.subTest(code=code):
                 self.printer.sd.current_file = object()

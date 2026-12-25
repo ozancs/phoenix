@@ -621,7 +621,7 @@ class HardStopTests(RecoveryCase):
         toolhead = self.printer.toolhead
         stepper = SimpleNamespace(offset=0., get_name=lambda: "stepper_z", get_step_dist=lambda: .0025)
         stepper.get_mcu_position = lambda: round((toolhead.position[2] + stepper.offset) / .0025)
-        toolhead.get_kinematics = lambda: SimpleNamespace(get_steppers=lambda: [stepper])
+        toolhead.kinematics.get_steppers = lambda: [stepper]
 
         def rewrite(z):
             toolhead.position[2] += z
@@ -638,6 +638,27 @@ class HardStopTests(RecoveryCase):
         self.run_recovery("RESUME")
         self.blocked("z_changed", p)
         self.assertEqual(len(self.printer.toolhead.moves), moves)
+
+    def test_homing_routine_that_goes_down_is_stopped_before_it_moves(self):
+        p = self.offered()
+        self.printer.settings.update({"stepper_x": {"endstop_pin": "^PE5"}, "stepper_y": {"endstop_pin": "^PJ1"}})
+        direct = []
+        self.printer.objects["homing"] = SimpleNamespace(cmd_G28=lambda gcmd: direct.append(gcmd.params))
+        self.printer.gcode.on_command = lambda line: line == "G28 X Y" and self.printer.toolhead.move(
+            [0., 0., 25.5, 0.], 10.)
+        self.send("CHECK", ITEM="part_attached", VALUE=1)
+        self.send("CHECK", ITEM="path_clear", VALUE=1)
+        self.run_recovery("LIFT")
+        self.assertEqual(self.positions(), [[130., 100., 25.6]])
+        self.assertIn("tried to lower the nozzle", p.get_status(0)["error"])
+        self.assertEqual((self.r["stage"], self.r["blocker"]), ("offer", None))
+        # The next attempt goes past that routine.
+        self.tick(1.)
+        self.lift()
+        self.assertEqual(direct, [{"X": "0", "Y": "0"}])
+        # The guard ends with the homing: the way back to the print goes down.
+        self.run_recovery("HEAT", "RESUME")
+        self.assertEqual(self.positions()[-1], [130., 100., 20.6])
 
     def test_z_hop_of_the_homing_routine_is_kept(self):
         self.z_stepper()
@@ -980,6 +1001,40 @@ class RestoreTests(RecoveryCase):
         self.assertIn("SET_Z_THERMAL_ADJUST ENABLE=1 TEMP_COEFF=0.010000000 REF_TEMP=22.500000",
                       self.printer.gcode.commands)
         self.assertEqual(thermal.last_z_adjust_mm, -.06)
+
+    def test_every_named_thermal_section_of_kalico_comes_back(self):
+        def thermal(**values):
+            return SimpleNamespace(**dict({"adjust_enable": True, "temp_coeff": .01, "ref_temperature": 22.,
+                                           "z_adjust_mm": .03}, **values))
+        names = ["z_thermal_adjust frame", "z_thermal_adjust hot end"]
+        frame, hot_end = thermal(), thermal(temp_coeff=-.002, z_adjust_mm=-.2)
+        self.printer.objects.update(zip(names, (frame, hot_end)))
+        p = self.offered()
+        corrections, warnings = p._corrections()
+        self.assertEqual((sorted(corrections["thermal_z"]), warnings), (names, ["thermal_z"]))
+        p.job["checkpoints"][-1]["corrections"] = corrections
+        during = []
+        self.printer.gcode.on_command = lambda line: line == "G28 X Y" and during.extend(
+            (obj.temp_coeff, obj.z_adjust_mm) for obj in (frame, hot_end))
+        self.lift()
+        self.assertEqual(during, [(0., 0.)] * 2)
+        self.run_recovery("HEAT", "RESUME")
+        self.assertEqual((frame.z_adjust_mm, hot_end.z_adjust_mm), (.03, -.2))
+        for line in ("COMPONENT=frame ENABLE=1 TEMP_COEFF=0.010000000 REF_TEMP=22.000000",
+                     "COMPONENT='hot end' ENABLE=1 TEMP_COEFF=-0.002000000 REF_TEMP=22.000000"):
+            self.assertIn("SET_Z_THERMAL_ADJUST " + line, self.printer.gcode.commands)
+
+    def test_records_with_fields_that_are_no_longer_written(self):
+        p = self.offered()
+        p.job["started_at"] = 1000.
+        p.job["checkpoints"][-1].update(position_kind="commanded_not_measured", corrections={
+            "bed_tilt": {"x": 0., "y": 0., "z": 0.}, "mesh_offset": {"x": 1., "y": 0., "fade": 0.}})
+        p.journal.save(p.job)
+        self.boot()
+        self.assertEqual(self.codes(), [])
+        self.lift()
+        self.run_recovery("HEAT", "RESUME")
+        self.assertEqual(self.phoenix.phase, "recording")
 
     def test_unknown_thermal_reference_switches_the_adjustment_off(self):
         thermal = SimpleNamespace(temp_coeff=.02, z_adjust_mm=.5)

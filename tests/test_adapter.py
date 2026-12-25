@@ -108,8 +108,23 @@ class Move:
         pass
 
 
+class Kinematics:
+    def __init__(self):
+        self.homed = []
+
+    def home(self, homing_state):
+        self.homed.append(homing_state.get_axes())
+
+    def check_move(self, move):
+        pass
+
+    def get_steppers(self):
+        return []
+
+
 class Toolhead:
     def __init__(self):
+        self.kinematics = Kinematics()
         self.position = [0., 0., 0., 0.]
         self.moves, self.set_positions = [], []
         self.homed_axes = "xyz"
@@ -131,7 +146,14 @@ class Toolhead:
                 "homed_axes": self.homed_axes, "max_velocity": 200., "max_accel": 3000.,
                 "print_time": self.queued_motion, "estimated_print_time": 0.}
 
+    def get_kinematics(self):
+        return self.kinematics
+
+    def check_busy(self, eventtime):
+        return self.queued_motion, 0., not self.queued_motion
+
     def move(self, position, speed):
+        self.kinematics.check_move(SimpleNamespace(end_pos=position, move_error=CommandError))
         self.position = list(position)
         self.moves.append((list(position), speed))
 
@@ -306,7 +328,8 @@ class Printer:
         return self.objects[name]
 
     def lookup_objects(self, prefix):
-        return [(name, obj) for name, obj in self.objects.items() if name.startswith(prefix + " ")]
+        return [(name, obj) for name, obj in self.objects.items()
+                if name == prefix or name.startswith(prefix + " ")]
 
     def register_event_handler(self, *args):
         pass

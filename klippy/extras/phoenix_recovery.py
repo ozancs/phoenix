@@ -685,7 +685,8 @@ class Recovery:
             self.warnings["xy_not_homed"] = reason
         else:
             self._enter("homing")
-            phoenix.homing.home(self.route, self.plan["lift"][2])
+            lift_z = self.plan["lift"][2]
+            phoenix.homing.home(self.route, lift_z, lift_z)
             self._still_moving()
             self._save_stage("homed", self.toolhead.get_position()[:4])
         self._enter("parking")

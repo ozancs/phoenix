@@ -9,9 +9,10 @@ import copy
 import logging
 import math
 import re
+import shlex
 
 from .phoenix_core import canonical, digest
-from .phoenix_homing import set_thermal_correction
+from .phoenix_homing import set_thermal_corrections
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
@@ -129,22 +130,30 @@ class PrintState:
         if skew is not None and hasattr(skew, "_update_skew"):
             factors = saved.get("skew", {})
             skew._update_skew(*(factors.get(plane, 0.) for plane in ("xy", "xz", "yz")))
-        thermal = self.printer.lookup_object("z_thermal_adjust", None)
-        if thermal is None:
-            return
-        values = saved.get("thermal_z", {})
+        recorded = saved.get("thermal_z", {})
+        if "adjust_enable" in recorded:  # 0.4.x knew only the section without a name.
+            recorded = {"z_thermal_adjust": recorded}
+        corrections = [(thermal, self._restore_thermal(name, recorded.get(name, {})))
+                       for name, thermal in self.printer.lookup_objects("z_thermal_adjust")]
+        if corrections:
+            set_thermal_corrections(self.printer, corrections)
+
+    def _restore_thermal(self, section, values):
+        """Settings of one z_thermal_adjust section; returns its correction in mm."""
+        command = "SET_Z_THERMAL_ADJUST"
+        if " " in section:  # Kalico allows several, each with a name.
+            command += " COMPONENT=" + shlex.quote(section.split(None, 1)[1])
         if any(values.get(key) is None for key in
                ("adjust_enable", "temp_coeff", "ref_temperature", "z_adjust_mm")):
             # Unknown reference: correcting from it would move Z by the whole temperature.
-            self.gcode.run_script_from_command("SET_Z_THERMAL_ADJUST ENABLE=0 TEMP_COEFF=0")
-            set_thermal_correction(self.printer, thermal, 0.)
-            return
+            self.gcode.run_script_from_command(command + " ENABLE=0 TEMP_COEFF=0")
+            return 0.
         # With the reference of the interrupted print the correction goes on as if
         # the print had never stopped, also when the frame is colder by now.
         self.gcode.run_script_from_command(
-            "SET_Z_THERMAL_ADJUST ENABLE=%d TEMP_COEFF=%.9f REF_TEMP=%.6f" % (
+            command + " ENABLE=%d TEMP_COEFF=%.9f REF_TEMP=%.6f" % (
                 values["adjust_enable"], values["temp_coeff"], values["ref_temperature"]))
-        set_thermal_correction(self.printer, thermal, values["z_adjust_mm"])
+        return values["z_adjust_mm"]
 
     def object_definitions(self):
         """Recorded EXCLUDE_OBJECT_DEFINE data that can be replayed safely."""

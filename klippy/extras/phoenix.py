@@ -697,7 +697,8 @@ class Phoenix:
             if mode == "XY":
                 self._demo_progress("homing", "Homing X and Y. Z is not homed.")
                 try:
-                    z = self.homing.home(self.demo["home_route"], plan["lift"][2])
+                    # The bed mesh is still on, so a level move can dip a little.
+                    z = self.homing.home(self.demo["home_route"], plan["lift"][2], plan["origin"][2])
                 except HardStop as exc:
                     raise ValueError("%s Exit the demo and check the homing configuration." % exc)
                 if not self._demo_heaters_off():
@@ -846,23 +847,21 @@ class Phoenix:
             values["skew"] = {axis: getattr(skew, axis + "_factor", 0.) for axis in ("xy", "xz", "yz")}
             if any(values["skew"].values()) and not hasattr(skew, "_update_skew"):
                 warnings.append("skew")
-        thermal = self.printer.lookup_object("z_thermal_adjust", None)
-        if thermal is not None:
-            values["thermal_z"] = {key: getattr(thermal, key, None) for key in
-                                   ("adjust_enable", "temp_coeff", "ref_temperature", "z_adjust_mm")}
-            if (getattr(thermal, "z_adjust_mm", 0.) or getattr(thermal, "last_z_adjust_mm", 0.)
-                    or (getattr(thermal, "adjust_enable", True) and getattr(thermal, "temp_coeff", 0.))):
-                warnings.append("thermal_z")
+        thermals = self.printer.lookup_objects("z_thermal_adjust")
+        if thermals:
+            values["thermal_z"] = {name: {key: getattr(thermal, key, None) for key in
+                                          ("adjust_enable", "temp_coeff", "ref_temperature", "z_adjust_mm")}
+                                   for name, thermal in thermals}
+        if any(getattr(thermal, "z_adjust_mm", 0.) or getattr(thermal, "last_z_adjust_mm", 0.)
+               or (getattr(thermal, "adjust_enable", True) and getattr(thermal, "temp_coeff", 0.))
+               for _, thermal in thermals):
+            warnings.append("thermal_z")
         tilt = self.printer.lookup_object("bed_tilt", None)
-        if tilt is not None:
-            values["bed_tilt"] = {axis: getattr(tilt, axis + "_adjust", 0.) for axis in "xyz"}
-            if any(values["bed_tilt"].values()):
-                warnings.append("bed_tilt")
+        if any(getattr(tilt, axis + "_adjust", 0.) for axis in "xyz"):
+            warnings.append("bed_tilt")
         mesh = self.printer.lookup_object("bed_mesh", None)
-        offsets = list(getattr(getattr(mesh, "z_mesh", None), "mesh_offsets", (0., 0.)))
-        offsets.append(getattr(mesh, "tool_offset", 0.))
-        if any(offsets):
-            values["mesh_offset"] = dict(zip(("x", "y", "fade"), offsets))
+        if (any(getattr(getattr(mesh, "z_mesh", None), "mesh_offsets", ()))
+                or getattr(mesh, "tool_offset", 0.)):
             warnings.append("mesh_offset")
         return values, warnings
 
