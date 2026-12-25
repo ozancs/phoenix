@@ -3,8 +3,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from klippy.extras.phoenix import RECORDING_WARNINGS, Phoenix
+from klippy.extras.phoenix import Phoenix
 import klippy.extras.phoenix_core as core
+from klippy.extras.phoenix_recovery import RECORDED_WARNINGS
 import test_adapter
 from test_adapter import Command
 
@@ -42,7 +43,7 @@ class RecordingTests(unittest.TestCase):
         self.sample(p.interval)
         self.sample(p.interval)
         with patch.object(p, "_snapshot", side_effect=RuntimeError("capture failed")), \
-             patch.object(p, "_event", side_effect=RuntimeError("event failed")), \
+             patch.object(p, "event", side_effect=RuntimeError("event failed")), \
              patch.object(self.printer.gcode, "respond_info", side_effect=RuntimeError("console failed")), \
              self.assertLogs(level="ERROR") as logs:
             for delay in (p.interval, 1., 2., 4., 8., 10., 10.):
@@ -68,8 +69,9 @@ class RecordingTests(unittest.TestCase):
     def test_failing_print_command_does_not_touch_the_recording(self):
         p = self.printing()
         self.sample()
-        with patch.object(p, "cmd_LAYER", side_effect=RuntimeError("broken")), self.assertLogs(level="WARNING"):
-            p._print_safe_command("LAYER", p.cmd_LAYER)(Command())
+        with patch.object(p, "_warn_optional", side_effect=[RuntimeError("broken"), None]) as warn:
+            self.printer.gcode.handlers["PHOENIX_LAYER"](Command(Z="bad"))
+        self.assertEqual(warn.call_count, 2)
         self.assertTrue(p.active)
         self.assertEqual(len(self.saved()["checkpoints"]), 1)
 
@@ -144,7 +146,7 @@ class RecordingTests(unittest.TestCase):
                 job = self.saved()
                 self.assertEqual(job["warnings"], [code])
                 self.assertEqual(job["checkpoints"][-1]["corrections"].get(code), value)
-                self.assertEqual(self.warning(), RECORDING_WARNINGS[code])
+                self.assertEqual(self.warning(), RECORDED_WARNINGS[code])
                 del self.printer.objects[name]
                 self.sample()
                 self.assertIsNone(self.warning())
@@ -208,6 +210,7 @@ class RecordingTests(unittest.TestCase):
         self.sample()
         self.printer.toolhead.position = [7., 8., 9., 10.]
         self.sample()
+        self.printer.restart()
         boot = Phoenix(self.config)
         boot._ready()
         self.addCleanup(boot.writer.flush)

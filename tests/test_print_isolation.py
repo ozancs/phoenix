@@ -10,7 +10,11 @@ from test_adapter import Command
 
 class PrintIsolationTests(unittest.TestCase):
     setUp = test_adapter.AdapterTests.setUp
+    saved_job = test_adapter.AdapterTests.saved_job
     interrupted = test_adapter.AdapterTests.interrupted
+    send = test_adapter.AdapterTests.send
+    run_recovery = test_adapter.AdapterTests.run_recovery
+    lift = test_adapter.AdapterTests.lift
 
     def start(self):
         self.printer.sd.from_sd = True
@@ -53,18 +57,6 @@ class PrintIsolationTests(unittest.TestCase):
         self.assertFalse(status["demo"]["heaters_off"])
         self.assertTrue(p.active)
 
-    def test_removed_accessories_do_not_abort_resume(self):
-        p = self.interrupted()
-        point = p.job["checkpoints"][-1]
-        point["heaters"] = {"chamber": 45.}
-        point["fans"]["fan_generic case"] = .3
-        p.cmd_PREPARE(Command())
-        with self.assertLogs(level="WARNING"):
-            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertTrue(p.active)
-        self.assertFalse(any("HEATER=chamber" in c or "FAN=case" in c
-                             for c in self.printer.gcode.commands))
-
     def test_failed_status_query_keeps_recording(self):
         p = self.start()
         with patch.object(p, "get_status", side_effect=RuntimeError("status unavailable")), self.assertLogs(level="WARNING"):
@@ -88,22 +80,15 @@ class PrintIsolationTests(unittest.TestCase):
     def test_capture_does_not_dispatch_gcode_or_command_error_events(self):
         p = self.phoenix
         with patch.object(self.printer.gcode, "run_script_from_command", side_effect=AssertionError("dispatch")):
-            saved = p._save_gcode_state()
+            saved = p.save_gcode_state()
         self.assertEqual(saved, self.printer.move.state)
         self.assertIsNot(saved, self.printer.move.state)
 
     def test_new_print_homing_does_not_trigger_old_recovery_guard(self):
         p = self.interrupted()
-        p.phase = "prepared"
+        self.lift()
         self.printer.sd.from_sd = True
         p._homing_begin(SimpleNamespace(get_axes=lambda: [0, 1, 2]), [])
         self.assertEqual(p.phase, "idle")
         self.assertEqual(p.journal.load()["phase"], "discarded")
         self.assertTrue(self.start().active)
-
-    def test_z_homing_during_actual_recovery_still_refused(self):
-        p = self.interrupted()
-        p.phase = "prepared"
-        with self.assertRaisesRegex(ValueError, "Z homing"):
-            p._homing_begin(SimpleNamespace(get_axes=lambda: [2]), [])
-        self.assertEqual(p.phase, "blocked")

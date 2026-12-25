@@ -52,7 +52,8 @@ class MeshRecoveryTests(unittest.TestCase):
         self.adapter.printer.objects["bed_mesh"] = bed
         return bed
 
-    def recorded(self, algo):
+    def recorded(self, algo="bicubic"):
+        """An interrupted print whose adaptive mesh the restart has lost."""
         params = dict(min_x=20., max_x=180., min_y=30., max_y=190.,
                       x_count=4, y_count=4, mesh_x_pps=2, mesh_y_pps=2,
                       algo=algo, tension=.2)
@@ -63,60 +64,68 @@ class MeshRecoveryTests(unittest.TestCase):
                          for y in range(4)])
         mesh.set_zero_reference(71.3, 82.7)
         bed = self.bed(mesh)
-        self.p.target = {"mesh": json.loads(json.dumps(self.p._mesh()))}
-        bed.z_mesh = None  # Restart loses the transient adaptive profile.
-        return bed, mesh
+        p = self.adapter.interrupted()
+        p.mesh_cache = None
+        mesh_id, record = p._mesh_record()
+        self.assertNotIn("mesh_matrix", record)  # Rounded matrices are derived.
+        p.job["meshes"] = {mesh_id: json.loads(json.dumps(record))}
+        for point in p.job["checkpoints"]:
+            point["mesh_id"] = mesh_id
+        bed.z_mesh = None
+        return bed, mesh, p.job["meshes"][mesh_id]
 
-    def test_adaptive_round_trip_preserves_compensation_without_commands(self):
+    def restore(self):
+        """Guided recovery up to the running print; returns the warning codes."""
+        self.p.recovery.inspect()
+        found = set(self.p.recovery.warnings)
+        self.adapter.lift()
+        self.adapter.run_recovery("HEAT", "RESUME")
+        self.assertEqual(self.p.phase, "recording")
+        return found
+
+    def test_adaptive_mesh_is_rebuilt_exactly_without_probing(self):
         for algo in ("lagrange", "bicubic", "direct"):
             with self.subTest(algo=algo):
-                bed, original = self.recorded(algo)
-                before = list(self.adapter.printer.gcode.commands)
-                self.p._restore_mesh()
-                self.assertTrue(self.p._mesh_matches())
+                bed, original, _ = self.recorded(algo)
+                self.assertNotIn("mesh_not_exact", self.restore())
                 for x, y in ((0, 0), (71.3, 82.7), (115.55, 140.7), (250, 250)):
                     self.assertEqual(original.calc_z(x, y), bed.z_mesh.calc_z(x, y))
-                self.assertEqual(before, self.adapter.printer.gcode.commands)
-                self.assertEqual(self.adapter.printer.toolhead.moves, [])
+                self.assertFalse(any("MESH" in line for line in self.adapter.printer.gcode.commands))
+                self.p.cmd_END(test_adapter.Command())
+                self.adapter.printer.sd.active = False
 
-    def test_corrupt_mesh_refused_before_install(self):
-        bed, _ = self.recorded("bicubic")
-        self.p.target["mesh"]["raw_mesh_matrix"][0][0] += 1
-        with self.assertRaisesRegex(ValueError, "reproduced"):
-            self.p._restore_mesh()
-        self.assertEqual(bed.installed, [])
+    def test_record_without_an_exact_mesh_continues_with_the_closest_one(self):
+        def shifted(record):
+            record["mesh_matrix"] = [[9.]]  # 0.4.11 also stored the rounded grid.
 
-    def test_invalid_grid_refused_before_install(self):
-        bed, _ = self.recorded("lagrange")
-        self.p.target["mesh"]["raw_mesh_matrix"][0].pop()
-        with self.assertRaisesRegex(ValueError, "invalid"):
-            self.p._restore_mesh()
-        self.assertEqual(bed.installed, [])
+        def torn(record):
+            record["raw_mesh_matrix"][0].pop()
 
-    def test_old_missing_profile_has_actionable_error(self):
+        def old(record):  # Before 0.4.11 only the profile name was usable.
+            for key in ("mesh_params", "raw_probed_matrix", "raw_mesh_matrix"):
+                record.pop(key)
+        for damage in (shifted, torn, old):
+            for profiles in ({}, {"adaptive-test": {}}):
+                with self.subTest(damage=damage.__name__, profiles=profiles):
+                    bed, _, record = self.recorded()
+                    damage(record)
+                    status = bed.get_status
+                    bed.get_status = lambda t: dict(status(t), profiles=profiles)
+                    self.adapter.printer.gcode.commands.clear()
+                    self.assertIn("mesh_not_exact", self.restore())
+                    self.assertIsNone(bed.z_mesh)
+                    self.assertEqual("BED_MESH_PROFILE LOAD=adaptive-test"
+                                     in self.adapter.printer.gcode.commands, bool(profiles))
+                    self.p.cmd_END(test_adapter.Command())
+                    self.adapter.printer.sd.active = False
+
+    def test_lost_mesh_file_continues_without_a_mesh(self):
+        self.recorded()
+        self.p.job["meshes"] = {}
+        self.assertIn("mesh_not_exact", self.restore())
+
+    def test_print_without_a_mesh_clears_a_mesh_left_by_a_macro(self):
         bed = self.bed(None)
-        self.p.target = {"mesh": {"profile_name": "adaptive-lost"}}
-        with self.assertRaisesRegex(ValueError, "older recovery record"):
-            self.p._restore_mesh()
-        self.assertEqual(bed.installed, [])
-
-    def test_legacy_comparison_ignores_new_metadata(self):
-        bed, original = self.recorded("bicubic")
-        bed.z_mesh = original
-        for key in ("mesh_params", "raw_probed_matrix", "raw_mesh_matrix"):
-            self.p.target["mesh"].pop(key)
-        self.assertTrue(self.p._mesh_matches())
-
-    def test_mesh_stored_once_per_job_and_restored_from_record(self):
-        bed, original = self.recorded("bicubic")
-        bed.z_mesh = original
-        first = self.p._mesh_record()
-        second = self.p._mesh_record()
-        self.assertEqual(first[0], second[0])
-        self.assertNotIn("mesh_matrix", first[1])  # Rounded matrices are derived.
-        self.p.job = {"meshes": {first[0]: first[1]}}
-        self.p.target = {"mesh": self.p._point_mesh({"mesh_id": first[0]})}
-        bed.z_mesh = None
-        self.p._restore_mesh()
-        self.assertTrue(self.p._mesh_matches())
-        self.assertEqual(original.calc_z(71.3, 82.7), bed.z_mesh.calc_z(71.3, 82.7))
+        self.adapter.interrupted()
+        self.assertNotIn("mesh_not_exact", self.restore())
+        self.assertEqual(bed.installed, [None, None])

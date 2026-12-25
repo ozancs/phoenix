@@ -1,12 +1,28 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts.setup import (AUTOSAVE, ConfigTree, ROOT, SSH_ORIGIN, apply_changes,
                            deploy_command, main, plan_config, printer_state)
+
+
+class LinkTests(unittest.TestCase):
+    def test_modules_without_a_link_are_found_after_an_update(self):
+        """Moonraker pulls the repository but never links files that are new in it."""
+        with tempfile.TemporaryDirectory() as directory:
+            extras = Path(directory) / "extras"
+            extras.mkdir()
+            (extras / "__init__.py").write_text("")
+            try:
+                for name in ("phoenix.py", "phoenix_core.py"):
+                    (extras / name).symlink_to(ROOT / "klippy/extras" / name)
+            except OSError:
+                self.skipTest("This system does not allow symbolic links")
+            subprocess.run([sys.executable, "-c", "import extras.phoenix"], cwd=directory, check=True)
 
 
 class SetupTests(unittest.TestCase):

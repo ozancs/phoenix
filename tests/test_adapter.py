@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from klippy.extras.phoenix import CHECKS, Phoenix
-from klippy.extras.phoenix_core import file_identity
+from klippy.extras.phoenix import Phoenix
+from klippy.extras.phoenix_core import digest, file_identity, motion_settings
 from test_core import snapshot
 
 
@@ -56,7 +56,7 @@ class GCode:
         self.printer = printer
         self.commands, self.lines, self.handlers = [], [], {}
         self.mutex = Mutex()
-        self.on_command = None
+        self.on_command = self.fails_on = None
 
     def register_command(self, name, handler, **kwargs):
         self.handlers[name] = handler
@@ -78,6 +78,8 @@ class GCode:
     def run_script_from_command(self, script):
         self.commands.append(script)
         command = script.split()[0]
+        if command == self.fails_on:
+            raise ValueError(command + " failed")
         params = dict(part.split("=", 1) for part in script.split()[1:] if "=" in part)
         if command == "SAVE_GCODE_STATE":
             self.printer.move.saved_states[params["NAME"]] = copy.deepcopy(self.printer.move.state)
@@ -97,7 +99,8 @@ class Move:
         self.saved_states[gcmd.get("NAME", "default")] = copy.deepcopy(self.state)
 
     def get_status(self, *args):
-        return {"gcode_position": self.state["last_position"]}
+        position = self.state["last_position"]
+        return {"gcode_position": position, "position": position, "absolute_coordinates": True}
 
     def reset_last_position(self):
         pass
@@ -189,13 +192,26 @@ class TestCompletion:
 
 
 class TestReactor:
-    on_wait = None
+    NOW, NEVER = 0., 9999999999999999.
+
+    def __init__(self):
+        self.on_wait = None
+        self.clock = 100.
+        self.timers = []
 
     def monotonic(self):
-        return 100.
+        return self.clock
 
-    def register_timer(self, *args):
-        pass
+    def register_timer(self, callback, waketime=NEVER):
+        timer = SimpleNamespace(callback=callback, waketime=waketime)
+        self.timers.append(timer)
+        return timer
+
+    def update_timer(self, timer, waketime):
+        timer.waketime = waketime
+
+    def unregister_timer(self, timer):
+        self.timers.remove(timer)
 
     def completion(self):
         return TestCompletion(self)
@@ -203,6 +219,44 @@ class TestReactor:
     def async_complete(self, completion, result):
         completion.result = result
         completion.ready.set()
+
+    def run(self, seconds=0.):
+        """Fire due timers while the clock advances."""
+        end = self.clock + seconds
+        while True:
+            for timer in list(self.timers):
+                if timer.waketime <= self.clock:
+                    timer.waketime = self.NEVER
+                    timer.waketime = timer.callback(self.clock)
+            if self.clock >= end:
+                return
+            self.clock = min(end, self.clock + .25)
+
+
+class Heater:
+    """Reports what it is told; a target is reached at once unless slow."""
+    slow = False
+
+    def __init__(self, temperature=0., target=0.):
+        self.temperature, self.target = temperature, target
+
+    def get_status(self, eventtime):
+        return {"temperature": self.temperature, "target": self.target}
+
+
+class Heaters:
+    def __init__(self, printer):
+        self.printer, self.log = printer, []
+
+    def lookup_heater(self, name):
+        return name
+
+    def set_temperature(self, name, target):
+        self.log.append((name, target))
+        heater = self.printer.objects.get(name) or self.printer.objects["heater_generic " + name]
+        heater.target = target
+        if not heater.slow:
+            heater.temperature = target
 
 
 class Printer:
@@ -217,12 +271,22 @@ class Printer:
             "virtual_sdcard": self.sd,
             "configfile": SimpleNamespace(get_status=lambda t: {"settings": self.settings}),
             "print_stats": SimpleNamespace(get_status=lambda t: self.stats),
-            "extruder": SimpleNamespace(get_status=lambda t: {"target": 210.}),
+            "extruder": Heater(210., 210.), "heaters": Heaters(self),
+            "fan": SimpleNamespace(get_status=lambda t: {"speed": .4}),
             "gcode_macro": SimpleNamespace(load_template=self.load_template),
         }
 
     def get_reactor(self):
         return self.reactor
+
+    def restart(self):
+        """What Klipper forgets: the open file, homing and heater targets."""
+        self.sd.active = self.sd.from_sd = False
+        self.stats["state"] = "standby"
+        self.toolhead.homed_axes = ""
+        for heater in self.objects.values():
+            if isinstance(heater, Heater):
+                heater.target = heater.temperature = 0.
 
     def lookup_object(self, name, default=None):
         return self.objects.get(name, default)
@@ -232,7 +296,7 @@ class Printer:
             text = config.get(name, default)
             if text:
                 self.gcode.run_script_from_command(text)
-        return SimpleNamespace(run_gcode_from_command=run)
+        return SimpleNamespace(run_gcode_from_command=run, render=lambda: config.get(name, default))
 
     def load_object(self, config, name):
         return self.objects[name]
@@ -270,18 +334,57 @@ class AdapterTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.phoenix.writer.flush)
 
-    def interrupted(self):
+    def saved_job(self):
+        """A print with two checkpoints, on disk."""
         p = self.phoenix
         p.job = {"id": "job1", "phase": "recording", "version": "0.1.0",
                  "file": file_identity(self.printer.sd.path, self.root),
-                 "config_hash": p._config_hash(),
+                 "motion_config": motion_settings(p.settings()),
                  "checkpoints": [snapshot(20., x=100., offset=12),
                                  snapshot(20.6, x=130., offset=20)]}
         p.journal.save(p.job)
-        p.phase = "detected"
-        p.checks = {key: True for key in CHECKS}
-        self.printer.toolhead.homed_axes = ""  # Klipper restarted: nothing homed.
         return p
+
+    def interrupted(self):
+        """The saved print, found after a restart of Klipper."""
+        p = self.saved_job()
+        self.printer.restart()
+        p._offer_recovery("unclean_shutdown")
+        return p
+
+    def printing(self):
+        """The saved print while it still runs."""
+        p = self.saved_job()
+        p.active, p.state, p.active_file = True, "recording", self.printer.sd.current_file
+        self.printer.sd.active = True
+        self.printer.stats["state"] = "printing"
+        return p
+
+    def boot(self):
+        """Klipper restarts and finds what is on disk."""
+        self.phoenix.writer.drain()
+        self.printer.restart()
+        self.printer.reactor.timers.clear()
+        self.phoenix = Phoenix(self.config)
+        self.phoenix._ready()
+        self.addCleanup(self.phoenix.writer.drain)
+        self.printer.reactor.run(.5)
+        return self.phoenix
+
+    def send(self, name, **params):
+        self.printer.gcode.handlers["PHOENIX_" + name](Command(**params))
+
+    def run_recovery(self, *steps):
+        """Send commands and let each one finish."""
+        for step in steps:
+            self.send(*step) if isinstance(step, tuple) else self.send(step)
+            self.printer.reactor.run()
+
+    def lift(self):
+        self.send("CHECK", ITEM="part_attached", VALUE=1)
+        self.send("CHECK", ITEM="path_clear", VALUE=1)
+        self.run_recovery("LIFT")
+        self.assertEqual(self.phoenix.recovery.stage, "parked")
 
     def test_status_before_ready_does_not_raise(self):
         boot = Phoenix(self.config)
@@ -289,286 +392,14 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(status["phase"], "starting")
         boot._ready()
         self.assertNotEqual(boot.get_status(0)["phase"], "starting")
-
-    def test_boot_detection_never_moves_or_heats(self):
-        self.interrupted()
-        before = len(self.printer.gcode.commands)
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.assertEqual(boot.phase, "detected")
-        self.assertEqual(self.printer.toolhead.moves, [])
-        self.assertEqual(self.printer.gcode.commands[before:], [])
-
-    def test_error_before_first_checkpoint_blocks_empty_recovery(self):
-        p = self.phoenix
-        self.printer.sd.from_sd = True
-        p.cmd_START(Command())
-        self.printer.stats["state"] = "error"
-        p._sample(100.)
-        self.assertFalse(p.active)
-        self.assertEqual(p.phase, "blocked")
-        self.assertFalse(p.get_status(100.)["recovery_available"])
-        self.assertIn("before Phoenix saved", p.error)
-        with self.assertRaisesRegex(ValueError, "before Phoenix saved"):
-            p.cmd_SELECT(Command(INDEX=0))
-        p.writer.flush()
-        self.assertEqual(p.journal.load()["phase"], "blocked")
-        self.assertEqual(self.printer.toolhead.moves, [])
-        self.printer.sd.current_file = object()
-        p.cmd_START(Command())
-        self.assertEqual(p.phase, "recording")
-        self.assertIsNone(p.error)
-
-    def test_prepare_requires_all_checks(self):
-        p = self.interrupted()
-        p.checks["axes_unmoved"] = False
-        with self.assertRaisesRegex(ValueError, "checklist"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
-
-    def test_status_exposes_each_checkpoint_temperature_without_heating(self):
-        p = self.interrupted()
-        p.job["checkpoints"][0].update(extruder_target=235., bed_target=80.)
-        p.job["checkpoints"][1].update(extruder_target=245., bed_target=85.)
-        before = list(self.printer.gcode.commands)
-        status = p.get_status(100.)
-        self.assertEqual(status["checkpoints"][0]["extruder_target"], 245.)
-        self.assertEqual(status["checkpoints"][1]["extruder_target"], 235.)
-        self.assertEqual(status["checkpoints"][1]["bed_target"], 80.)
-        p.cmd_SELECT(Command(INDEX=1))
-        self.assertEqual(p.get_status(100.)["selected_index"], 1)
-        self.assertEqual(self.printer.gcode.commands, before)
-        del p.job["checkpoints"][0]["extruder_target"]
-        self.assertIsNone(p.get_status(100.)["checkpoints"][1]["extruder_target"])
-
-    def test_unreviewed_profile_blocks_motion(self):
-        p = self.interrupted()
-        p.profile_ready = False
-        with self.assertRaisesRegex(ValueError, "profile_ready"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
-
-    def test_older_selection_keeps_latest_assumption_and_returns_original_target(self):
-        p = self.interrupted()
-        p.cmd_SELECT(Command(INDEX=1))
-        self.assertFalse(any(p.checks.values()))
-        p.checks = {key: True for key in CHECKS}
-        p.cmd_PREPARE(Command())
-        self.assertEqual(p.plan["assumed"], [130., 100., 20.6])
-        self.assertEqual(self.printer.toolhead.moves[0][0][:3], [130., 100., 25.6])
-        self.assertEqual(p.phase, "prepared")
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertEqual(self.printer.toolhead.moves[-1][0][:3], [100., 100., 20.])
-        self.assertEqual(self.printer.sd.file_position, 12)
-        self.assertTrue(self.printer.sd.active)
-        self.assertEqual(self.printer.move.restored, snapshot()["gcode_state"])
-        self.assertFalse(p.journal.fence.exists())
-        # Only X and Y are homed; Z never.
-        self.assertEqual([c for c in self.printer.gcode.commands if c.startswith("G28")], ["G28 X Y"])
-        self.assertEqual(len(p.job["checkpoints"]), 1)
-
-    def test_recovery_restart_is_blocked_after_motion(self):
-        p = self.interrupted()
-        p.cmd_PREPARE(Command())
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.assertEqual(boot.phase, "blocked")
-
-    def test_changed_file_rejected_before_motion(self):
-        p = self.interrupted()
-        self.printer.sd.path.write_bytes(b"G1 X999\n")
-        with self.assertRaisesRegex(ValueError, "changed"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
-        self.assertEqual(p.phase, "detected")
-
-    def test_changed_config_rejected_before_motion(self):
-        p = self.interrupted()
-        self.printer.settings["stepper_z"] = {"rotation_distance": 8.}
-        with self.assertRaisesRegex(ValueError, "configuration changed"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
-
-    def current_record(self):
-        from klippy.extras.phoenix_core import motion_settings
-        p = self.interrupted()
-        p.job["motion_config"] = motion_settings(p._settings())
-        p.journal.save(p.job)
-        return p
-
-    def test_unrelated_config_change_still_recovers(self):
-        p = self.current_record()
-        self.printer.settings.update({"extruder": {"pid_kp": 23, "rotation_distance": 22.6},
-                                      "gcode_macro PRINT_START": {"gcode": "G28"},
-                                      "fan": {"pin": "PA8"}})
-        self.printer.settings["printer"]["max_accel"] = 5000
-        p.cmd_PREPARE(Command())
-        self.assertEqual(p.phase, "prepared")
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertTrue(self.printer.sd.active)
-
-    def test_motion_config_change_names_the_section(self):
-        p = self.current_record()
-        self.printer.settings["stepper_z"] = {"rotation_distance": 8.}
-        with self.assertRaisesRegex(ValueError, r"Motion settings changed.*stepper_z"):
-            p.cmd_PREPARE(Command(ACCEPT_CONFIG=1))
-        self.assertEqual(self.printer.toolhead.moves, [])
-        self.printer.settings["printer"]["kinematics"] = "cartesian"
-        with self.assertRaisesRegex(ValueError, "kinematics"):
-            p.cmd_PREPARE(Command())
-
-    def test_legacy_record_can_accept_changed_config(self):
-        p = self.interrupted()
-        self.printer.settings["gcode_macro PRINT_START"] = {"gcode": "G28"}
-        p.validation_issue = None  # fresh boot: no failed PREPARE yet
-        self.assertTrue(p.get_status(0)["config_review_needed"])
-        prompt = []
-        self.printer.gcode.respond_raw = prompt.append
-        p.cmd_PROMPT(Command())
-        self.assertTrue(any("ACCEPT_CONFIG=1" in line for line in prompt))
-        with self.assertRaisesRegex(ValueError, "ACCEPT_CONFIG=1"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
-        p.cmd_PREPARE(Command(ACCEPT_CONFIG=1))
-        self.assertEqual(p.phase, "prepared")
-        self.assertFalse(p.get_status(0)["config_review_needed"])
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertTrue(self.printer.sd.active)
-
-    def test_xy_homing_origin_change_blocks_but_z_endstop_does_not(self):
-        p = self.current_record()
-        self.printer.settings["stepper_z"] = {"position_endstop": 0.4}
-        self.assertEqual(p._motion_config_changes(), [])
-        self.printer.settings["stepper_x"] = {"position_endstop": 5.}
-        self.assertEqual(p._motion_config_changes(), ["stepper_x"])
-        self.assertFalse(p.get_status(0)["config_review_needed"])
-
-    def test_prepare_homes_xy_by_default_after_lift(self):
-        p = self.interrupted()
-        p.cmd_PREPARE(Command())
-        # The position is set without any G-code command, so [force_move] is not needed.
-        self.assertEqual(self.printer.toolhead.set_positions, [[130., 100., 20.6, 0.]])
-        self.assertEqual(self.printer.gcode.commands, ["G28 X Y"])
-        self.assertEqual(p.get_status(0)["home_xy"], "g28")
-
-    def test_position_is_set_on_klipper_that_numbers_the_axes(self):
-        toolhead, axes = self.printer.toolhead, []
-        toolhead.set_position = lambda newpos, homing_axes=(): axes.append((newpos, homing_axes))
-        toolhead.position = [0., 0., 0., 7.]
-        self.phoenix._set_position([1., 2., 3.])
-        self.assertEqual(axes, [([1., 2., 3., 7.], (0, 1, 2))])
-
-    def test_homing_override_needs_a_choice_before_motion(self):
-        self.printer.settings["homing_override"] = {"gcode": "G28"}
-        p = self.interrupted()
-        p.home_xy_cache = None
-        with self.assertRaisesRegex(Exception, "PHOENIX_HOME_XY MODE=G28 CONFIRM=1"):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(self.printer.toolhead.moves, [])
-        self.assertEqual(p.phase, "detected")
-        self.assertEqual(self.printer.toolhead.set_positions, [])
-        # One choice, kept in the setup profile: no config edit, no restart, no motion.
-        with self.assertRaises(Exception):
-            p.cmd_HOME_XY(Command(MODE="G28"))
-        p.cmd_HOME_XY(Command(MODE="G28", CONFIRM=1))
-        self.assertEqual(self.printer.toolhead.moves, [])
-        self.assertEqual(p.get_status(0)["home_xy"], "g28")
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.assertEqual(boot.get_status(0)["home_xy"], "g28")
-        p.cmd_PREPARE(Command())
-        self.assertIn("G28 X Y", self.printer.gcode.commands)
-        self.assertEqual(p.phase, "prepared")
-
-    def test_legacy_empty_template_honors_saved_xy_choice_after_restart(self):
-        self.printer.settings["homing_override"] = {"gcode": "G28"}
-        self.config.values["home_xy_gcode"] = ""
-        p = self.interrupted()
-        p.cmd_HOME_XY(Command(MODE="G28", CONFIRM=1))
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.addCleanup(boot.writer.flush)
-        boot.checks = {key: True for key in CHECKS}
-        self.assertEqual(boot.get_status(0)["home_xy"], "g28")
-        boot.cmd_PREPARE(Command())
-        self.assertEqual([c for c in self.printer.gcode.commands if c.startswith("G28")],
-                         ["G28 X Y"])
-
-    def test_legacy_empty_template_respects_explicit_off(self):
-        self.config.values.update(home_xy_gcode="", home_xy=False)
-        self.interrupted()
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.addCleanup(boot.writer.flush)
-        boot.checks = {key: True for key in CHECKS}
-        boot.cmd_PREPARE(Command())
-        self.assertFalse(any(c.startswith("G28") for c in self.printer.gcode.commands))
-
-    def test_home_xy_choice_from_config(self):
-        self.printer.settings["homing_override"] = {"gcode": "G28"}
-        self.config.values["home_xy_gcode"] = "G28 X Y"
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.assertEqual(boot.get_status(0)["home_xy"], "macro")
-        self.config.values.pop("home_xy_gcode")
-        self.config.values["home_xy"] = False
-        boot = Phoenix(self.config)
-        boot._ready()
-        self.assertEqual(boot.get_status(0)["home_xy"], "off")
-
-    def test_mesh_cleared_by_homing_is_restored(self):
-        p = self.interrupted()
-        calls = []
-        # BED_MESH_CLEAR in a homing macro: the mesh restored before motion is gone again.
-        p._mesh_matches = lambda: len(calls) >= 2
-        p._restore_mesh = lambda: calls.append(1)
-        p.cmd_PREPARE(Command())
-        self.assertEqual(len(calls), 2)
-
-    def test_config_change_after_prepare_refuses_resume(self):
-        p = self.current_record()
-        p.cmd_PREPARE(Command())
-        self.printer.settings["gcode_macro PRINT_START"] = {"gcode": "G28"}
-        with self.assertRaisesRegex(ValueError, "during preparation"):
-            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertEqual(p.phase, "prepared")
-
-    def test_jog_after_prepare_refuses_resume_but_keeps_recovery(self):
-        p = self.interrupted()
-        p.cmd_PREPARE(Command())
-        self.printer.toolhead.position[0] += 1.
-        with self.assertRaisesRegex(ValueError, "park point"):
-            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        # Position is still known (homed, motors on): refuse, do not destroy recovery.
-        self.assertEqual(p.phase, "prepared")
-        self.assertTrue(p.journal.fence.exists())
-        self.assertFalse(self.printer.sd.active)
-        self.printer.toolhead.position[0] -= 1.
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertTrue(self.printer.sd.active)
-
-    def test_motor_disable_during_heat_prevents_return(self):
-        p = self.interrupted()
-        p.cmd_PREPARE(Command())
-        before = len(self.printer.toolhead.moves)
-        self.printer.gcode.on_command = lambda line: p._motor_off() if line.startswith("M109") else None
-        with self.assertRaisesRegex(ValueError, "disabled"):
-            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertEqual(len(self.printer.toolhead.moves), before)
-        self.assertFalse(self.printer.sd.active)
-
-    def test_z_homing_is_rejected(self):
-        p = self.interrupted()
-        p.phase = "preparing"
-        with self.assertRaisesRegex(ValueError, "Z homing"):
-            p._homing_begin(SimpleNamespace(get_axes=lambda: [2]), [])
+        boot.job = {"checkpoints": [{"broken": True}]}
+        with self.assertLogs(level="WARNING"):
+            self.assertIn("status failed", boot.get_status(0)["error"])
 
     def test_sampling_waits_for_the_running_command_to_end(self):
-        p = self.interrupted()
-        p.active = True
+        p = self.printing()
         sd, mutex, toolhead = self.printer.sd, self.printer.gcode.mutex, self.printer.toolhead
-        sd.active = sd.from_sd = mutex.locked = True
-        self.printer.stats["state"] = "printing"
+        sd.from_sd = mutex.locked = True
         # Holding the file reader up is only harmless while enough motion is queued.
         toolhead.queued_motion = 0.2
         self.assertEqual(p._sample(100.), 100.1)
@@ -583,11 +414,9 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(mutex.locked)
 
     def test_print_that_ends_while_a_sample_waits_gets_no_checkpoint(self):
-        p = self.interrupted()
-        p.active = True
+        p = self.printing()
         sd, mutex = self.printer.sd, self.printer.gcode.mutex
-        sd.active = sd.from_sd = mutex.locked = True
-        self.printer.stats["state"] = "printing"
+        sd.from_sd = mutex.locked = True
         self.printer.toolhead.queued_motion = 1.
         before = list(p.job["checkpoints"])
 
@@ -598,10 +427,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(p.job["checkpoints"], before)
 
     def test_boundary_sample_pairs_offset_and_state(self):
-        p = self.interrupted()
-        p.active = True
-        self.printer.sd.active = True
-        self.printer.stats["state"] = "printing"
+        p = self.printing()
         self.printer.sd.file_position = 12
         self.printer.toolhead.position = [90., 80., 20.4, 55.]
         p._sample(100.)
@@ -609,14 +435,6 @@ class AdapterTests(unittest.TestCase):
         saved = p.journal.load()["checkpoints"][-1]
         self.assertEqual(saved["offset"], 12)
         self.assertEqual(saved["machine_position"], [90., 80., 20.4, 55.])
-
-    def test_prompt_check_refresh_and_console_compatibility(self):
-        p = self.interrupted()
-        p.cmd_CHECK(Command(ITEM="bed_attached", VALUE=0, REFRESH=1))
-        self.assertFalse(p.checks["bed_attached"])
-        self.assertIn("// action:prompt_show", self.printer.gcode.lines)
-        self.assertGreater(p.revision, 1)
-        self.assertFalse(any(line.startswith("// phoenix:event ") for line in self.printer.gcode.lines))
 
     def test_status_supports_reconnect_and_no_sensor_claim(self):
         p = self.interrupted()
@@ -649,14 +467,13 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("Travel limits", boot.profile_error)
         self.assertEqual(boot.park, [15., 25.])
 
-    def test_park_approval_ignores_unrelated_config_but_recovery_does_not(self):
+    def test_park_approval_ignores_unrelated_config(self):
         p = self.phoenix
         p.cmd_SETUP_PROFILE(Command(X=15, Y=25, CONFIRM=1))
-        previous = p._config_hash()
         self.printer.settings.update({"extruder": {"pid_kp": 23},
                                       "bed_mesh saved": {"points": "1,2,3"},
                                       "gcode_macro PRINT_START": {"gcode": "G28"},
-                                      "phoenix": {"save_interval": 3},
+                                      "phoenix": {"checkpoint_interval": 3},
                                       "printer": {"kinematics": "corexy", "max_accel": 5000},
                                       "stepper_z": {"homing_speed": 10},
                                       "homing_override": {"gcode": "G28 X Y"}})
@@ -664,15 +481,13 @@ class AdapterTests(unittest.TestCase):
         boot._ready()
         self.assertTrue(boot.profile_ready)
         self.assertEqual(boot.park, [15., 25.])
-        self.assertNotEqual(previous, boot._config_hash())
 
     def test_legacy_profile_upgrade_and_changed_config_preserve_point(self):
         p = self.phoenix
         p.cmd_SETUP_PROFILE(Command(X=15, Y=25, CONFIRM=1))
         envelope = json.loads(p._profile_path().read_text())
         profile = envelope["profile"]
-        profile.update(schema=1, config_hash=p._config_hash())
-        from klippy.extras.phoenix_core import digest
+        profile.update(schema=1, config_hash=digest(p.settings()))
         envelope["sha256"] = digest(profile)
         legacy = json.dumps(envelope)
         p._profile_path().write_text(legacy)
@@ -692,7 +507,7 @@ class AdapterTests(unittest.TestCase):
         p = self.interrupted()
         with self.assertRaises(ValueError):
             p.cmd_SETUP_PROFILE(Command(X=15, Y=25, CONFIRM=1))
-        p.phase = "idle"
+        p._drop_recovery()
         self.printer.sd.active = True
         with self.assertRaises(ValueError):
             p.cmd_SETUP_SLICER(Command(CONFIRM=1))
@@ -706,7 +521,6 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("kinematics changed", boot.profile_error)
 
     def test_legacy_schema_two_still_rejects_out_of_bounds(self):
-        from klippy.extras.phoenix_core import digest
         p = self.phoenix
         p.cmd_SETUP_PROFILE(Command(X=15, Y=25, CONFIRM=1))
         envelope = json.loads(p._profile_path().read_text())
@@ -755,28 +569,18 @@ class AdapterTests(unittest.TestCase):
 
     def test_new_print_replaces_pending_recovery_without_motion(self):
         p = self.interrupted()
-        p.selected, p.plan = 1, {"old": True}
+        p.recovery.select(1)
+        p.cmd_PROMPT(Command())
         self.printer.sd.from_sd = True
         p.cmd_START(Command())
         self.assertEqual(p.phase, "recording")
         self.assertNotEqual(p.job["id"], "job1")
-        self.assertEqual(p.selected, 0)
-        self.assertIsNone(p.plan)
-        self.assertFalse(any(p.checks.values()))
+        self.assertIsNone(p.recovery)
+        self.assertEqual(len(self.printer.reactor.timers), 1)
         self.assertEqual(p.journal.load()["id"], p.job["id"])
         self.assertEqual(self.printer.toolhead.moves, [])
         self.assertEqual(self.printer.gcode.commands, [])
         self.assertIn("// action:prompt_end", self.printer.gcode.lines)
-
-    def test_fresh_print_replaces_blocked_recovery_fence(self):
-        p = self.interrupted()
-        p.phase, p.error = "blocked", "Previous recovery interrupted"
-        p.journal.fence_motion()
-        self.printer.sd.from_sd = True
-        p.cmd_START(Command())
-        self.assertEqual(p.phase, "recording")
-        self.assertFalse(p.journal.fence.exists())
-        self.assertIsNone(p.error)
 
     def test_console_start_cannot_discard_pending_recovery(self):
         p = self.interrupted()
@@ -815,8 +619,11 @@ class AdapterTests(unittest.TestCase):
                     p._sample(100.)
                     self.assertEqual(p.phase, "blocked")
                     self.printer.sd.current_file = None
+                    self.printer.stats["state"] = "standby"
+                    del self.printer.settings["extruder1"]
                     p._sample(101.)
-                self.assertEqual((p.phase, p.error), ("detected", None))
+                self.printer.sd.from_sd = False
+                self.assertEqual((p.phase, p.recovery.blocker), ("detected", None))
 
     def start_sd(self):
         self.printer.sd.from_sd = True

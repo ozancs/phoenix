@@ -23,6 +23,13 @@ LOG_LIMIT = 240
 GENERATION_ONLY = ("file", "config_hash", "motion_config", "objects", "checkpoints")
 
 
+class HardStop(ValueError):
+    """A reason why this print cannot be continued. Interfaces translate the code."""
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code, self.text = code, text
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=True, allow_nan=False).encode("utf-8")
@@ -44,16 +51,20 @@ def file_identity(path, root):
 
 
 def verify_file(identity, root, offset):
-    path = (Path(root) / identity["relative_path"]).resolve()
-    if file_identity(path, root) != identity:
-        raise ValueError("G-code file changed; recovery refused")
+    """Path of the recorded file; a HardStop when printing cannot go on in it."""
+    name = identity["relative_path"]
+    path = (Path(root) / name).resolve()
+    if not path.is_file():
+        raise HardStop("file_missing", "%s is no longer on the printer." % name)
+    if path.stat().st_size != identity["size"] or file_identity(path, root) != identity:
+        raise HardStop("file_changed", "%s is not the file that was being printed." % name)
     if not isinstance(offset, int) or not 0 <= offset < identity["size"]:
-        raise ValueError("Resume offset is outside the file")
+        raise HardStop("record_invalid", "The saved position is outside the file.")
     with path.open("rb") as stream:
         if offset:
             stream.seek(offset - 1)
             if stream.read(1) != b"\n":
-                raise ValueError("Resume offset is not a complete line boundary")
+                raise HardStop("record_invalid", "The saved position is not at the start of a line.")
     return path
 
 
@@ -101,7 +112,7 @@ class Journal:
 
     A line repeats every small entry of the job, so a lost line costs one
     checkpoint and nothing else. A power cut can tear only the last line.
-    Recovery motion has a separate durable fence.
+    The state of a running recovery is part of the job.
     """
     def __init__(self, directory):
         self.directory = Path(directory).expanduser()
@@ -121,6 +132,7 @@ class Journal:
 
     @property
     def fence(self):
+        """0.4.x left this file when a recovery was interrupted after its lift."""
         return self.directory / "recovery-in-progress.json"
 
     def _generation(self, slot):
@@ -264,9 +276,6 @@ class Journal:
                 path.unlink()
         self.stored_meshes = set()
 
-    def fence_motion(self):
-        atomic_write(self.fence, canonical({"reason": "Recovery preparation moved axes"}))
-
     def clear_fence(self):
         if self.fence.exists():
             self.fence.unlink()
@@ -341,16 +350,16 @@ def run_disk_task(reactor, task):
 
 MOTION_KEYS = ("rotation_distance", "microsteps", "full_steps_per_rotation", "gear_ratio",
                "step_pin", "dir_pin", "position_min", "position_max")
-# Recovery homes X and Y again, so their homing origin must match too. Z is
-# never homed during recovery, and Z_OFFSET_APPLY_ENDSTOP rewrites its endstop.
+# Recovery homes X and Y again, so their homing origin matters too. Z is never
+# homed during recovery, and Z_OFFSET_APPLY_ENDSTOP rewrites its endstop.
 XY_HOME_KEYS = ("position_endstop", "homing_positive_dir", "endstop_pin")
 
 
 def motion_settings(settings):
     """Config that changes what a recorded machine position means.
 
-    Macros, heaters, fans, sensors and other modules may change between the
-    power loss and recovery; kinematics and stepper geometry must not.
+    Recovery compares it and warns; macros, heaters, fans, sensors and other
+    modules are not part of it.
     """
     result = {"kinematics": (settings.get("printer") or {}).get("kinematics")}
     for section, values in settings.items():
@@ -381,7 +390,6 @@ def initialize_recording(writer, journal, path, root, metadata, settings, replac
         measure("old_recovery_close", lambda: journal.terminal("replaced"))
     job = dict(metadata)
     job["file"] = measure("file_hash", lambda: file_identity(path, root))
-    job["config_hash"] = measure("config_hash", lambda: digest(settings))
     job["motion_config"] = motion_settings(settings)
     measure("journal_slot_1", lambda: journal.save(job))
     measure("journal_slot_2", lambda: journal.save(job))
@@ -405,40 +413,33 @@ def validate_snapshot(snapshot):
 MIN_CLEARANCE = 1.0
 
 
-def recovery_plan(latest, selected, clearance, park, limits, max_z=None):
-    """Current position ALWAYS comes from latest, never the selected older point.
+def recovery_plan(current, selected, clearance, park, limits, print_top):
+    """Waypoints in machine/toolhead coordinates, not G-code coordinates.
 
-    All positions are machine/toolhead coordinates, not G-code coordinates.
-    Lift above both endpoints and the tallest point printed so far (max_z, for
-    sequential prints), traverse at clearance, then descend separately. Near
-    the Z limit the clearance shrinks, never below MIN_CLEARANCE.
+    current is where the head is assumed to be, never the selected older point.
+    Lift above the head and above the tallest point printed so far (print_top),
+    travel there, then descend separately. Near the Z limit the clearance
+    shrinks, never below MIN_CLEARANCE. Without a park point the head stays
+    where the lift or the homing left it.
     """
-    validate_snapshot(latest)
     validate_snapshot(selected)
-    if not math.isfinite(clearance) or clearance <= 0:
-        raise ValueError("Clearance must be positive")
-    current = latest["machine_position"][:3]
-    target = selected["machine_position"][:3]
-    top = max(current[2], target[2])
-    if max_z is not None:
-        if not math.isfinite(max_z):
-            raise ValueError("Invalid recorded print height")
-        top = max(top, max_z)
-    room = limits[1][2] - top
-    effective = min(clearance, room)
-    if effective < min(clearance, MIN_CLEARANCE):
-        raise ValueError("lift exceeds Z travel limits: only %.2f mm above the print" % max(room, 0.))
-    safe_z = top + effective
-    points = {"assumed": current, "lift": [current[0], current[1], safe_z],
-              "park": [park[0], park[1], safe_z],
-              "above_target": [target[0], target[1], safe_z], "target": target}
-    for label, point in points.items():
-        for axis, value in enumerate(point):
-            if not math.isfinite(value) or not limits[0][axis] <= value <= limits[1][axis]:
-                raise ValueError("%s exceeds %s travel limits" % (label, "XYZ"[axis]))
-    points["clearance"] = effective
-    points["clearance_reduced"] = effective < clearance
-    return points
+    if not all(math.isfinite(v) for v in list(current) + [print_top]):
+        raise ValueError("Invalid recorded position")
+    current, target = list(current[:3]), list(selected["machine_position"][:3])
+    top = max(target[2], print_top)
+    safe_z = max(current[2], min(max(top, current[2]) + clearance, limits[1][2]))
+    room = safe_z - top
+    if room < min(clearance, MIN_CLEARANCE):
+        raise HardStop("no_room", "There is not enough Z travel left to lift the nozzle: only %.2f mm "
+                                  "above the print." % max(room, 0.))
+    for axis, name in enumerate("XYZ"):
+        if not limits[0][axis] <= target[axis] <= limits[1][axis]:
+            raise HardStop("out_of_range", "The saved %s position (%.2f) is outside the travel limits "
+                                           "of the printer." % (name, target[axis]))
+    return {"assumed": current, "lift": current[:2] + [safe_z],
+            "park": list(park or current[:2]) + [safe_z],
+            "above_target": target[:2] + [safe_z], "target": target,
+            "clearance": room, "clearance_reduced": room < clearance}
 
 
 def demo_plan(current, limits, clearance):

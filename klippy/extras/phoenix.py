@@ -1,25 +1,31 @@
-"""Phoenix for Klipper: user-guided, best-effort power-loss recovery.
+"""Phoenix for Klipper: best-effort recovery of interrupted prints.
 
 Copyright (C) 2026 Phoenix for Klipper contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 import copy
-import inspect
 import json
 import logging
 import math
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
-from .phoenix_core import (Journal, JournalWriter, atomic_write, canonical, digest,
-                           demo_plan, recovery_plan, verify_file, run_disk_task,
-                           initialize_recording, motion_settings)
+# The installer links only phoenix.py and phoenix_core.py into Klipper, and an
+# update from Moonraker does not run it again. The other modules are found
+# where this link points.
+sys.modules[__package__].__path__.append(str(Path(__file__).resolve().parent))
 
-VERSION = "0.4.19"
-SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
-OBJECT_NAME = re.compile(r"^[^\s=|;]+$")
+from .phoenix_core import (HardStop, Journal, JournalWriter, atomic_write, canonical, digest, demo_plan,  # noqa: E402
+                           initialize_recording, run_disk_task)
+from .phoenix_homing import XYHoming  # noqa: E402
+from .phoenix_prompt import recovery_screen  # noqa: E402
+from .phoenix_recovery import BEFORE_LIFT, LEGACY_CHECKS, RECORDED_WARNINGS, Recovery  # noqa: E402
+from .phoenix_restore import SAFE_NAME  # noqa: E402
+
+VERSION = "0.5.0"
 STARTUP_MOTION = re.compile(r"\b(G28|BED_MESH_CALIBRATE|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|PROBE)\b", re.I)
 SELECTION_TOLERANCE = 0.001
 # Timer delay while no command boundary is available, and the longest delay
@@ -31,37 +37,34 @@ MIN_MOTION_BUFFER = 0.75
 # Older checkpoints are kept about this far apart (seconds), so that a short
 # checkpoint_interval does not shorten the choice of earlier resume points.
 HISTORY_SPACING = 1.5
-RECORDING_WARNINGS = {
-    "skew": "Skew correction is active and cannot be read completely.",
-    "thermal_z": "Thermal Z adjustment is active; its correction may differ after a restart.",
-    "bed_tilt": "Bed tilt correction is active; a calibration that was not saved is lost after a restart.",
-    "mesh_offset": "The bed mesh is shifted with BED_MESH_OFFSET.",
-    "extra_axis": "An extra axis is linked with GCODE_AXIS; its position is not restored.",
-    "accessory_unreadable": "A fan or an extra heater could not be read; its setting is not restored.",
+# Command names without PHOENIX_, and their help texts.
+COMMANDS = {
+    "START": "Automatic print-start hook; not a manual action",
+    "END": "Automatic print-end hook; not a manual action",
+    "LAYER": None,
+    "STATUS": "Show Phoenix recording and recovery status",
+    "ANALYZE": "Show what a recovery would start from, without moving",
+    "SETUP": "Set up Phoenix or change the park point",
+    "SETUP_PROFILE": None,
+    "SETUP_SLICER": None,
+    "HOME_XY": "MODE=OFF keeps recovery from homing X and Y, MODE=G28 allows it again",
+    "DEMO": "Try recovery on an empty bed, without heating or extrusion",
 }
-PREPARE_TEXT = {
-    "g28": "Prepare recovery lifts Z, homes X and Y (G28 X Y), then parks. Z is not homed; it keeps the saved height.",
-    "macro": "Prepare recovery lifts Z, runs home_xy_gcode, then parks. Z is not homed; it keeps the saved height.",
-    "off": "Prepare recovery lifts Z and parks. X and Y are not homed (home_xy: False); they must not have moved.",
-    "needs_choice": "Choose how X and Y are homed: your homing_override may also home Z, which Phoenix cannot check.",
+RECOVERY_COMMANDS = {
+    "PROMPT": "Open the recovery pop-up",
+    "RECOVER": "Start recovery: MODE=GUIDED, or MODE=AUTO CONFIRM=1",
+    "CHECK": "Confirm a recovery check: ITEM=part_attached or path_clear, VALUE=1",
+    "SELECT": "Continue from an earlier checkpoint: INDEX=n",
+    "LIFT": "Lift the nozzle off the part, home X and Y, park",
+    "PREPARE": "Same as PHOENIX_LIFT, for older interfaces",
+    "HEAT": "Heat bed, chamber and nozzle to the saved print temperatures",
+    "PRIME": "Extrude (or retract) at the recovery park point",
+    "RESUME": "Return to the print and continue it",
+    "CANCEL": "Stop Auto pilot or the current wait; recovery stays available",
+    "DISCARD": "Forget the interrupted print: CONFIRM=1",
 }
-HOME_XY_CHOICE = ("This printer homes through homing_override or a G28 macro, so Phoenix cannot tell whether "
-                  "G28 X Y also homes or probes Z. If it homes only the axes it is asked for, run "
-                  "PHOENIX_HOME_XY MODE=G28 CONFIRM=1. To keep the assumed X/Y position without homing, run "
-                  "PHOENIX_HOME_XY MODE=OFF CONFIRM=1. No restart needed.")
-LEGACY_CONFIG_CHANGED = ("Printer configuration changed since the saved print. This record is from "
-                         "Phoenix 0.4.15 or older and cannot show what changed. If steppers, kinematics "
-                         "and travel limits are unchanged, continue with PHOENIX_PREPARE ACCEPT_CONFIG=1.")
-CHECKS = ("bed_attached", "axes_unmoved", "plate_unmoved", "nozzle_free",
-          "path_clear", "uncertainty_accepted")
-CHECK_TEXT = {
-    "bed_attached": "The print is still firmly attached to the bed.",
-    "axes_unmoved": "The axes have not moved since the interruption.",
-    "plate_unmoved": "The build plate has not been removed or shifted.",
-    "nozzle_free": "The nozzle is free of the print (not frozen into plastic).",
-    "path_clear": "The lift, optional XY homing and parking path are clear.",
-    "uncertainty_accepted": "I accept position, queue and Z-hop uncertainty.",
-}
+# The rest does nothing while a print runs.
+DURING_A_PRINT = ("START", "END", "LAYER", "STATUS", "ANALYZE", "CLOSE_PROMPT")
 
 
 class Phoenix:
@@ -86,73 +89,65 @@ class Phoenix:
         # Kept for existing installs; older points must also stay on the same layer.
         self.max_selection_z_delta = config.getfloat("max_selection_z_delta", 2., minval=0.)
         self.recovery_idle_timeout = config.getfloat("recovery_idle_timeout", 3600., minval=60., maxval=21600.)
+        self.release_temp = config.getfloat("release_temp", 150., minval=0., maxval=300.)
         self.bed_soak = config.getfloat("bed_soak", 0., minval=0., maxval=1800.)
-        self.idle_saved = None
-        self.notice = None
-        self.mesh_cache = None
+        self.autopilot_settle = config.getfloat("autopilot_settle", 15., minval=0., maxval=600.)
+        self.autopilot_countdown = config.getfloat("autopilot_countdown", 10., minval=1., maxval=600.)
         macro = self.printer.load_object(config, "gcode_macro")
-        # Recovery homes X and Y by default: a head moved or a skipped step while
-        # the power was off would otherwise resume the print shifted.
-        self.home_xy_enabled = config.getboolean("home_xy", True)
-        self.home_xy_custom = bool(config.get("home_xy_gcode", "").strip())
-        # Older installs have an explicit empty template. Klipper applies a
-        # template default only when the option is absent.
-        self.home_xy = (macro.load_template(config, "home_xy_gcode")
-                        if self.home_xy_custom else None)
+        # Older installs have an empty home_xy_gcode, which means none.
+        template = (macro.load_template(config, "home_xy_gcode")
+                    if config.get("home_xy_gcode", "").strip() else None)
+        self.homing = XYHoming(self.printer, self.settings, config.getboolean("home_xy", True), template)
         self.directory = config.get("state_path", "~/printer_data/phoenix")
         self.vsd = self.printer.load_object(config, "virtual_sdcard")
         self.move = self.printer.load_object(config, "gcode_move")
+        self.idle_saved = None
+        self.mesh_cache = None
         self.active = False
         self.active_file = None
-        self.recovery_off_file = None
-        self.before_off = None  # (phase, reason, error) to return to after an unsupported print
+        self.unsupported_file = None  # print on a printer that recovery does not support
         self.start_file = None  # print whose recording could not be opened yet
         self.sample_error = None
         self.retry_delay = 0.
         self.objects_seen = None
         self.optional_warnings = set()
-        self.phase = "idle"
+        self.state = "idle"  # what Phoenix does apart from a recovery
+        self.recovery = None
         self.reason = ""
         self.job = None
-        self.selected = 0
-        self.checks = {key: False for key in CHECKS}
-        self.plan = None
         self.error = None
         self.layer_z = None
-        self.position_source = None
         self.revision = 0
         self.busy = False
         self.demo = {"phase": "off"}
-        self.validation_issue = None
+        self.prompt_open = False
         self.ready = False
-        self.home_xy_cache = None
-        self.home_xy_choice = None  # owner's choice for homing_override printers, kept in the setup profile
-        self.config_accepted = False
-        self.prepared_config = None
-        self.review_cache = None
         self.startup_timing = None
         self.shutdown_seen = False
         self.journal = self.writer = None
-        for name in ("START", "END", "STATUS", "SELECT", "CHECK", "PREPARE",
-                     "RESUME", "DISCARD", "PROMPT", "LAYER", "SETUP",
-                     "SETUP_PROFILE", "SETUP_SLICER", "DEMO", "ANALYZE", "HEAT", "PRIME", "HOME_XY"):
-            self.gcode.register_command("PHOENIX_" + name, self._print_safe_command(name, getattr(self, "cmd_" + name)),
-                                        desc={"SETUP": "Set up Phoenix or change the park point",
-                                              "HEAT": "Heat bed and nozzle to the saved print temperatures",
-                                              "HOME_XY": "Choose how recovery homes X and Y on printers with homing_override",
-                                              "PRIME": "Extrude (or retract) at the recovery park point",
-                                              "STATUS": "Show Phoenix recording and recovery status",
-                                              "ANALYZE": "Explain recovery evidence and uncertainty without moving",
-                                              "DEMO": "Try recovery on an empty bed, without heating or extrusion",
-                                              "START": "Automatic print-start hook; not a manual action",
-                                              "END": "Automatic print-end hook; not a manual action"}.get(name))
+        for name, description in COMMANDS.items():
+            self._register("PHOENIX_" + name, getattr(self, "cmd_" + name), description)
+        for name, description in RECOVERY_COMMANDS.items():
+            self._register("PHOENIX_" + name, self._recovery_command(getattr(self, "cmd_" + name)), description)
+        self._register("PHOENIX_CLOSE_PROMPT", self.cmd_CLOSE_PROMPT)
         for name in ("SETUP_HOME", "SETUP_JOG", "DEMO_START", "DEMO_CHECK", "DEMO_RECOVER", "DEMO_EXIT"):
-            self.gcode.register_command("_PHOENIX_" + name,
-                                        self._print_safe_command(name, getattr(self, "cmd_" + name)))
+            self._register("_PHOENIX_" + name, getattr(self, "cmd_" + name))
         self.printer.register_event_handler("klippy:ready", self._ready)
         self.printer.register_event_handler("klippy:shutdown", self._shutdown)
         self.printer.register_event_handler("stepper_enable:motor_off", self._motor_off)
         self.printer.register_event_handler("homing:home_rails_begin", self._homing_begin)
+
+    @property
+    def phase(self):
+        """The public phase: a waiting or running recovery comes before everything else."""
+        if self.unsupported_file is not None:
+            return "blocked"
+        if self._recovering():
+            return self.recovery.phase
+        return self.state
+
+    def _recovering(self):
+        return self.recovery is not None and self.recovery.stage != "resumed"
 
     def _safe_notice(self, message):
         try:
@@ -160,28 +155,44 @@ class Phoenix:
         except Exception:
             logging.exception("Phoenix notification failed")
 
-    def _print_in_progress(self):
+    def print_in_progress(self):
         # An unavailable status provider must not turn a Phoenix UI command
         # into an unguarded heater or movement command.
         try:
             return (self.active or self.vsd.is_active() or self.vsd.is_cmd_from_sd()
-                    or self._status("print_stats").get("state") in ("printing", "paused"))
+                    or self.object_status("print_stats").get("state") in ("printing", "paused"))
         except Exception:
             return True
 
-    def _print_safe_command(self, name, handler):
+    def _register(self, name, handler, description=None):
+        short = name.split("PHOENIX_", 1)[1]
+
         def dispatch(gcmd):
-            printing = self._print_in_progress()
-            if printing and name not in ("START", "END", "LAYER", "STATUS", "ANALYZE", "CLOSE_PROMPT"):
-                self._safe_notice("Phoenix: %s is unavailable during a print. Printing is unchanged." % name)
+            printing = self.print_in_progress()
+            if printing and short not in DURING_A_PRINT:
+                self._safe_notice("Phoenix: %s is unavailable during a print. Printing is unchanged." % short)
                 return
             try:
-                return handler(gcmd)
+                handler(gcmd)
             except Exception as exc:
                 if not printing:
                     raise
                 self._warn_optional(name, exc)
-        return dispatch
+        self.gcode.register_command(name, dispatch, desc=description)
+
+    def _recovery_command(self, handler):
+        """Every recovery command takes REFRESH=1 and shows the pop-up of the new stage."""
+        def run(gcmd):
+            notice = None
+            try:
+                handler(gcmd)
+            except Exception as exc:
+                notice = str(exc)
+                raise gcmd.error("Phoenix %s: %s" % (VERSION, exc))
+            finally:
+                if gcmd.get_int("REFRESH", 0):
+                    self._show_recovery_prompt(notice)
+        return run
 
     def _ready(self):
         self.toolhead = self.printer.lookup_object("toolhead")
@@ -190,32 +201,31 @@ class Phoenix:
         self._load_setup_profile()
         try:
             self.journal = Journal(self.directory)
-            self.job = self.journal.load()
+            job = self.journal.load()
             self.writer = JournalWriter(self.journal)
-            if self.journal.fence.exists():
-                self.phase = "blocked"
-                self.error = "Recovery was interrupted after preparation began. Position needs manual review."
-            elif self.job and self.job.get("phase") == "recording":
-                self.phase = "detected" if self.job.get("checkpoints") else "blocked"
-                self.reason = "unclean_shutdown"
-                if self.phase == "blocked":
-                    self.error = "Interrupted job has no usable checkpoint."
-            elif self.job and self.job.get("phase") == "blocked":
-                self.phase = "blocked"
-                self.error = self.job.get("error", "Previous Phoenix operation failed")
-            self._event("ready")
-            if not self._setup_status()["complete"]:
-                self.gcode.respond_info("Phoenix setup needs attention. Open PHOENIX_SETUP_GUIDE or run PHOENIX_SETUP.")
-            for warning in self._startup_risks():
-                self.gcode.respond_info("Phoenix warning: " + warning)
-            if self.phase in ("detected", "blocked"):
-                self.gcode.respond_info("Phoenix: interrupted print detected (power loss or restart). "
-                                        "No automatic motion. Run PHOENIX_PROMPT or PHOENIX_STATUS.")
+            # "blocked" was written by 0.4.x when a recovery went wrong after the lift.
+            if job and job.get("phase") in ("recording", "blocked"):
+                self.job = job
+                if job["phase"] == "blocked" or self.journal.fence.exists():
+                    job.update(phase="recording", recovery={"stage": "lifting"})
+                self._offer_recovery("unclean_shutdown")
+            self.event("ready")
         except Exception as exc:
-            self.phase, self.error = "blocked", str(exc)
+            self.state, self.error = "blocked", str(exc)
             logging.exception("Phoenix journal initialization")
             self.gcode.respond_info("Phoenix unavailable: " + str(exc))
+        if not self._setup_status()["complete"]:
+            self.gcode.respond_info("Phoenix setup needs attention. Open PHOENIX_SETUP_GUIDE or run PHOENIX_SETUP.")
+        for warning in self._startup_risks():
+            self.gcode.respond_info("Phoenix warning: " + warning)
         self.reactor.register_timer(self._sample, self.reactor.monotonic() + self.interval)
+
+    def _offer_recovery(self, reason):
+        self.active, self.reason = False, reason
+        self.recovery = Recovery(self, self.job)
+        self.event("interrupted")
+        self._safe_notice("Phoenix: interrupted print detected. Nothing moves by itself. "
+                          "Open PHOENIX_RECOVERY to continue it.")
 
     def _shutdown(self):
         self.active = False
@@ -227,7 +237,7 @@ class Phoenix:
         try:
             if not self.vsd.is_cmd_from_sd():
                 return False
-            if self.phase in ("detected", "preparing", "prepared", "heating", "returning"):
+            if self._recovering():
                 self._finish("discarded")
             if self.demo["phase"] != "off":
                 self.demo = {"phase": "off"}
@@ -241,8 +251,8 @@ class Phoenix:
             return
         if self.demo["phase"] not in ("off", "ready", "complete"):
             self.demo.update(phase="blocked", error="Motors were disabled. Exit the demo and home again.")
-        if self.phase in ("preparing", "prepared", "heating", "returning"):
-            self._block("Motors were disabled during recovery; position is no longer trusted.")
+        if self._recovering():
+            self.recovery.motors_off()
 
     def _homing_begin(self, homing_state, rails):
         if self._normal_print_event():
@@ -253,13 +263,12 @@ class Phoenix:
                 raise self.gcode.error(self.demo["error"])
         elif self.demo["phase"] not in ("off", "ready", "complete"):
             self.demo.update(phase="blocked", error="Homing changed the demo position. Exit and start again.")
-        if self.phase in ("preparing", "prepared", "heating", "returning") and 2 in homing_state.get_axes():
-            self._block("Z homing is not allowed during Phoenix recovery.")
-            raise self.gcode.error(self.error)
+        if self._recovering():
+            self.recovery.homing_begins(homing_state.get_axes())
 
     def _startup_risks(self):
         risks = []
-        for name, options in self._settings().items():
+        for name, options in self.settings().items():
             if not name.startswith("delayed_gcode "):
                 continue
             try:
@@ -271,7 +280,7 @@ class Phoenix:
                              "drive the nozzle into the print before recovery opens." % name)
         return risks
 
-    def _extend_idle_timeout(self):
+    def extend_idle_timeout(self):
         # Klipper's idle_timeout (default 10 min) runs M84 and blocks recovery.
         idle = self.printer.lookup_object("idle_timeout", None)
         current = getattr(idle, "idle_timeout", None)
@@ -282,7 +291,7 @@ class Phoenix:
             self.idle_saved = current
             idle.idle_timeout = self.recovery_idle_timeout
 
-    def _restore_idle_timeout(self):
+    def restore_idle_timeout(self):
         if self.idle_saved is None:
             return
         idle = self.printer.lookup_object("idle_timeout", None)
@@ -290,34 +299,27 @@ class Phoenix:
             idle.idle_timeout = self.idle_saved
         self.idle_saved = None
 
-    def _block(self, message):
-        self.active = False
-        self._restore_idle_timeout()
-        self.phase, self.error = "blocked", message
-        if self.job and self.writer:
-            self.job["phase"], self.job["error"] = "blocked", message
-            self.writer.submit(self.job)
-        self._event("blocked")
-
-    def _event(self, event):
+    def event(self, name):
         self.revision += 1
         # Moonraker object subscriptions carry state/revision. Console is for people.
-        logging.debug("Phoenix event=%s phase=%s revision=%s", event, self.phase, self.revision)
+        logging.debug("Phoenix event=%s phase=%s revision=%s", name, self.phase, self.revision)
 
-    def _settings(self):
+    def stage_changed(self, stage):
+        """The recovery reached another stage: tell the interfaces."""
+        self.event(stage)
+        if self.prompt_open:
+            self._show_recovery_prompt()
+
+    def settings(self):
         return self.configfile.get_status(self.reactor.monotonic())["settings"]
-
-    def _config_hash(self):
-        return digest(self._settings())
 
     def _profile_path(self):
         return Path(self.directory).expanduser() / "setup-profile.json"
 
     def _park_config_hash(self):
-        # Approval tracks the usable machine envelope only. Full print-state
-        # validation remains separate in _config_hash().
+        # Approval tracks the usable machine envelope only.
         status = self.toolhead.get_status(self.reactor.monotonic())
-        return digest({"kinematics": self._settings().get("printer", {}).get("kinematics"),
+        return digest({"kinematics": self.settings().get("printer", {}).get("kinematics"),
                        "minimum": list(status["axis_minimum"][:3]),
                        "maximum": list(status["axis_maximum"][:3])})
 
@@ -330,8 +332,7 @@ class Phoenix:
             profile = envelope["profile"]
             if digest(profile) != envelope["sha256"] or profile["schema"] not in (1, 2, 3):
                 raise ValueError("Setup profile is corrupt; review the park point again")
-            if profile.get("home_xy") in ("g28", "off"):
-                self.home_xy_choice = profile["home_xy"]
+            self.homing.declined = profile.get("home_xy") == "off"
             self._validate_park(profile["park"], profile["clearance"])
             self.park, self.clearance = profile["park"], profile["clearance"]
             # Old schemas contain only a broad, irreversible hash. Adopt their
@@ -363,17 +364,17 @@ class Phoenix:
         profile = {"schema": 3, "config_hash": self._park_config_hash(), "park": self.park,
                    "clearance": self.clearance, "reviewed": self.profile_ready,
                    "slicer_confirmed": self.slicer_confirmed}
-        if self.home_xy_choice:
-            profile["home_xy"] = self.home_xy_choice
+        if self.homing.declined:
+            profile["home_xy"] = "off"
         atomic_write(self._profile_path(), canonical({"profile": profile, "sha256": digest(profile)}))
 
     def _setup_status(self, eventtime=None):
         if eventtime is None:
             eventtime = self.reactor.monotonic()
-        settings = self._settings()
+        settings = self.settings()
         compatible_error = None
         try:
-            self._check_supported()
+            self.check_supported()
         except ValueError as exc:
             compatible_error = str(exc)
         hooks = {"start": [], "end": []}
@@ -386,7 +387,7 @@ class Phoenix:
         homed = self.toolhead.get_status(eventtime).get("homed_axes", "")
         editable = (self.phase == "idle" and not self.busy and not self.vsd.is_active()
                     and self.demo["phase"] == "off"
-                    and self._status("print_stats").get("state") not in ("printing", "paused"))
+                    and self.object_status("print_stats").get("state") not in ("printing", "paused"))
         return {"complete": self.profile_ready and connected and not self.profile_error and not compatible_error,
                 "profile_ready": self.profile_ready, "profile_error": self.profile_error,
                 "park": list(self.park), "clearance": self.clearance,
@@ -501,7 +502,7 @@ class Phoenix:
         self.cmd_SETUP(followup)
 
     def _demo_heaters_off(self):
-        if any(self._status(name).get("target", 0) > 0 for name in ("extruder", "heater_bed")):
+        if any(self.object_status(name).get("target", 0) > 0 for name in ("extruder", "heater_bed")):
             return False
         return not any(heater.get_status(self.reactor.monotonic()).get("target", 0) > 0
                        for _, heater in self.printer.lookup_objects("heater_generic"))
@@ -525,58 +526,34 @@ class Phoenix:
         for line in ("begin Phoenix demo - no real print", "text " + message, "show"):
             self.gcode.respond_raw("// action:prompt_" + line)
 
-    def _home_xy_mode(self):
-        """g28, macro (home_xy_gcode), off, or needs_choice. Fixed until restart."""
-        if self.home_xy_cache is None:
-            self.home_xy_cache = self._find_home_xy_mode()
-        return self.home_xy_cache
-
-    def _find_home_xy_mode(self):
-        if self.home_xy_custom:
-            return "macro"
-        if not self.home_xy_enabled:
-            return "off"
-        # A homing_override or G28 macro is unknown code: it may home or probe Z
-        # into the part. The owner confirms it homes only the axes asked for.
-        if any(name in self._settings() for name in ("homing_override", "gcode_macro g28")):
-            return self.home_xy_choice or "needs_choice"
-        return "g28"
-
     def cmd_HOME_XY(self, gcmd):
         """Saved in the setup profile: no config edit and no restart. Never moves."""
-        self._require(gcmd, ("idle", "detected"))
-        if self.busy:
-            raise gcmd.error("Phoenix is busy")
+        self._require_free(gcmd)
+        if not (self.phase == "idle" or self._recovering() and self.recovery.stage in BEFORE_LIFT):
+            raise gcmd.error("How X and Y are homed can be chosen only before the lift.")
         mode = gcmd.get("MODE", "").lower()
         if mode not in ("g28", "off") or gcmd.get_int("CONFIRM", 0) != 1:
-            raise gcmd.error("Use PHOENIX_HOME_XY MODE=G28 CONFIRM=1 (your G28 X Y homes only X and Y) "
-                             "or PHOENIX_HOME_XY MODE=OFF CONFIRM=1 (keep the assumed X/Y position)")
-        old = self.home_xy_choice
-        self.home_xy_choice = mode
+            raise gcmd.error("Use PHOENIX_HOME_XY MODE=OFF CONFIRM=1 (recovery keeps the assumed X/Y position) "
+                             "or PHOENIX_HOME_XY MODE=G28 CONFIRM=1 (recovery homes X and Y when it can)")
+        old, self.homing.declined = self.homing.declined, mode == "off"
         try:
             self._persist_setup_profile()
         except OSError as exc:
-            self.home_xy_choice = old
+            self.homing.declined = old
             raise gcmd.error(str(exc))
-        self.home_xy_cache = None
-        self._event("setup_changed")
-        gcmd.respond_info("Phoenix: recovery %s." % ("homes X and Y with G28 X Y" if mode == "g28"
+        if self.recovery:
+            self.recovery.inspect_soon()
+        self.event("setup_changed")
+        gcmd.respond_info("Phoenix: recovery %s." % ("homes X and Y" if mode == "g28"
                                                      else "keeps the assumed X/Y position"))
-        if gcmd.get_int("REFRESH", 0):
-            self.cmd_PROMPT(gcmd)
-
-    def _demo_home_available(self):
-        # Only run the same G28 X Y path approved for real recovery.
-        # A custom home_xy_gcode template may do more than home X/Y.
-        return self._find_home_xy_mode() == "g28"
 
     def _demo_guard(self, gcmd, homed=False, cold=True):
         if self.busy:
             raise gcmd.error("Wait for the current demo movement to finish. Emergency stop remains available.")
-        if self.phase != "idle" or self.vsd.is_active() or self._status("print_stats").get("state") in ("printing", "paused"):
+        if self.phase != "idle" or self.vsd.is_active() or self.object_status("print_stats").get("state") in ("printing", "paused"):
             raise gcmd.error("Demo requires an idle printer with no interrupted print waiting for recovery.")
         try:
-            self._check_supported()
+            self.check_supported()
         except ValueError as exc:
             raise gcmd.error(str(exc))
         if homed and not all(axis in self.toolhead.get_status(self.reactor.monotonic())["homed_axes"] for axis in "xyz"):
@@ -587,7 +564,9 @@ class Phoenix:
     def cmd_DEMO(self, gcmd):
         self._demo_guard(gcmd, cold=False)
         if self.demo["phase"] == "off":
-            self.demo = {"phase": "ready", "checks": {"position_ok": False, "path_clear": False}, "error": None}
+            route, _ = self.homing.choose(self._demo_plan()["lift"] + [0.])
+            self.demo = {"phase": "ready", "checks": {"position_ok": False, "path_clear": False}, "error": None,
+                         "home_route": route}
         send = lambda line: self.gcode.respond_raw("// action:prompt_" + line)
         send("begin Phoenix demo - no real print")
         stage = self.demo["phase"]
@@ -611,8 +590,8 @@ class Phoenix:
             send("text Pretend power was lost here. The actual printer is still powered and its position is known.")
             send("text Saved demo point: X=%.1f Y=%.1f Z=%.1f" % tuple(self.demo["plan"]["origin"]))
             send("text Next: lift, park, simulate warm-up, signal with the fan, then return. Z is not homed.")
-            if self._demo_home_available():
-                send("text Choose Home X/Y and continue to test G28 X Y after the lift.")
+            if self.demo["home_route"]:
+                send("text Choose Home X/Y and continue to test homing after the lift.")
             else:
                 send("text XY homing is unavailable with the current recovery settings. This demo keeps the existing home position.")
             for key, label in (("position_ok", "The nozzle is at the shown point; nothing moved"),
@@ -621,7 +600,7 @@ class Phoenix:
                 send("button %s%s|_PHOENIX_DEMO_CHECK ITEM=%s VALUE=%d|%s" %
                      ("[OK] " if checked else "[ ] ", label, key, not checked, "success" if checked else "secondary"))
             if all(self.demo["checks"].values()):
-                if self._demo_home_available():
+                if self.demo["home_route"]:
                     send("button Home X/Y and continue|_PHOENIX_DEMO_RECOVER CONFIRM=1 HOME_MODE=XY|primary")
                 send("footer_button Continue using current home position|_PHOENIX_DEMO_RECOVER CONFIRM=1 HOME_MODE=KEEP|primary")
         elif stage == "complete":
@@ -685,16 +664,16 @@ class Phoenix:
             raise gcmd.error("Complete the demo checks before simulating recovery.")
         plan = self.demo["plan"]
         # Legacy/native clients without HOME_MODE must also have a usable route.
-        mode = gcmd.get("HOME_MODE", "XY" if self._demo_home_available() else "KEEP").upper()
+        mode = gcmd.get("HOME_MODE", "XY" if self.demo["home_route"] else "KEEP").upper()
         if mode not in ("KEEP", "XY"):
             raise gcmd.error("Choose KEEP (existing home position) or XY (home X/Y).")
-        if mode == "XY" and not self._demo_home_available():
-            raise gcmd.error("Use HOME_MODE=KEEP for this demo. Your custom homing routine will not be run or bypassed.")
+        if mode == "XY" and not self.demo["home_route"]:
+            raise gcmd.error("Use HOME_MODE=KEEP for this demo. X and Y cannot be homed here without touching Z.")
         if any(abs(self.toolhead.get_position()[i] - plan["origin"][i]) > .01 for i in range(3)):
             raise gcmd.error("The demo position changed. Exit the demo and start again.")
         fan = self.printer.lookup_object("fan", None)
         driver = getattr(fan, "fan", None)
-        previous_fan = self._status("fan").get("speed", 0.)
+        previous_fan = self.object_status("fan").get("speed", 0.)
         fan_changed = False
         self.demo["home_mode"] = mode.lower()
         self.busy = True
@@ -703,15 +682,12 @@ class Phoenix:
             self._demo_move(plan["lift"], self.z_speed)
             if mode == "XY":
                 self._demo_progress("homing", "Homing X and Y. Z is not homed.")
-                before = self._z_frame()
-                self.gcode.run_script_from_command("G28 X Y")
-                self.toolhead.wait_moves()
+                try:
+                    z = self.homing.home(self.demo["home_route"], plan["lift"][2])
+                except HardStop as exc:
+                    raise ValueError("%s Exit the demo and check the homing configuration." % exc)
                 if not self._demo_heaters_off():
                     raise ValueError("Homing enabled a heater. Stop the demo and review the homing configuration.")
-                try:
-                    z = self._checked_xy_homing_z(before, plan["lift"][2])
-                except ValueError as exc:
-                    raise ValueError("%s. Exit the demo and check the homing configuration." % exc)
                 if z > plan["lift"][2] + .01:
                     self._demo_move(list(plan["park"][:2]) + [z], min(self.travel_speed, 30.))
             else:
@@ -767,8 +743,10 @@ class Phoenix:
         self.gcode.respond_raw("// action:prompt_end")
 
     def _setup_edit_allowed(self, gcmd):
-        self._require(gcmd, ("idle",))
-        if self.vsd.is_active() or self._status("print_stats").get("state") in ("printing", "paused"):
+        self._require_free(gcmd)
+        if self.phase != "idle":
+            raise gcmd.error("Finish or discard the interrupted-print recovery before changing setup.")
+        if self.vsd.is_active() or self.object_status("print_stats").get("state") in ("printing", "paused"):
             raise gcmd.error("Finish the print before editing setup")
         if gcmd.get_int("CONFIRM", 0) != 1:
             raise gcmd.error("Review the setup and explicitly confirm with CONFIRM=1")
@@ -792,7 +770,7 @@ class Phoenix:
         except (OSError, ValueError) as exc:
             self.park, self.clearance, self.profile_ready, self.profile_error = old
             raise gcmd.error(str(exc))
-        self._event("setup_changed")
+        self.event("setup_changed")
         gcmd.respond_info("Park position saved. Phoenix will record automatically during your prints.")
         if gcmd.get_int("FINISH", 0):
             self.gcode.respond_raw("// action:prompt_end")
@@ -808,24 +786,13 @@ class Phoenix:
         except OSError as exc:
             self.slicer_confirmed = old
             raise gcmd.error(str(exc))
-        self._event("setup_changed")
+        self.event("setup_changed")
         if gcmd.get_int("REFRESH", 0):
             self.cmd_SETUP(gcmd)
 
-    def _status(self, name):
+    def object_status(self, name):
         obj = self.printer.lookup_object(name, None)
         return obj.get_status(self.reactor.monotonic()) if obj else {}
-
-    def _mesh(self):
-        status = self._status("bed_mesh")
-        result = {key: copy.deepcopy(status.get(key)) for key in
-                  ("profile_name", "mesh_min", "mesh_max", "probed_matrix", "mesh_matrix")}
-        z_mesh = getattr(self.printer.lookup_object("bed_mesh", None), "z_mesh", None)
-        if z_mesh:
-            result["mesh_params"] = copy.deepcopy(z_mesh.get_mesh_params())
-            result["raw_probed_matrix"] = copy.deepcopy(z_mesh.probed_matrix)
-            result["raw_mesh_matrix"] = copy.deepcopy(z_mesh.mesh_matrix)
-        return result
 
     def _mesh_record(self):
         """Id and data of the active mesh; checkpoints keep only the id.
@@ -836,7 +803,7 @@ class Phoenix:
         """
         z_mesh = getattr(self.printer.lookup_object("bed_mesh", None), "z_mesh", None)
         if self.mesh_cache is None or self.mesh_cache[0] is not z_mesh:
-            status = self._status("bed_mesh")
+            status = self.object_status("bed_mesh")
             record = {key: status.get(key) for key in ("profile_name", "mesh_min", "mesh_max")}
             if z_mesh is None:
                 record.update((key, status.get(key)) for key in ("probed_matrix", "mesh_matrix"))
@@ -847,15 +814,7 @@ class Phoenix:
             self.mesh_cache = (z_mesh, uuid.uuid4().hex[:16], record)
         return self.mesh_cache[1:]
 
-    def _point_mesh(self, point):
-        if "mesh_id" in point:
-            meshes = self.job.get("meshes", {})
-            if point["mesh_id"] not in meshes:
-                raise ValueError("Recorded bed mesh is missing from the recovery record")
-            return copy.deepcopy(meshes[point["mesh_id"]])
-        return copy.deepcopy(point["mesh"])
-
-    def _save_gcode_state(self):
+    def save_gcode_state(self):
         # Capture directly, avoiding G-code dispatch and its command-error events.
         command = self.gcode.create_gcode_command(
             "SAVE_GCODE_STATE", "SAVE_GCODE_STATE NAME=__PHOENIX_CAPTURE",
@@ -899,7 +858,7 @@ class Phoenix:
 
     def _snapshot(self):
         """The state of the print between two commands; None where it cannot resume."""
-        objects = self._status("exclude_object")
+        objects = self.object_status("exclude_object")
         exclusions = list(objects.get("excluded_objects", []) or [])
         if objects.get("current_object") and objects.get("current_object") in exclusions:
             # Inside an excluded object the G-code position is virtual; resuming
@@ -916,7 +875,7 @@ class Phoenix:
         fans, fans_read = self._accessory_values("fan_generic", "speed")
         heaters, heaters_read = self._accessory_values("heater_generic", "target")
         try:
-            speed = float(self._status("fan").get("speed", 0.))
+            speed = float(self.object_status("fan").get("speed", 0.))
             if not math.isfinite(speed) or not 0 <= speed <= 1:
                 raise ValueError("invalid fan speed")
             fans["fan"] = speed
@@ -925,19 +884,19 @@ class Phoenix:
             fans_read = False
         if not (fans_read and heaters_read):
             warnings.append("accessory_unreadable")
-        extruder = self._status("extruder")
+        extruder = self.object_status("extruder")
         limits = self.toolhead.get_status(self.reactor.monotonic())
         gcode_position = list(self.move.get_status()["gcode_position"])[:4]
         return {
             "id": uuid.uuid4().hex[:12], "saved_at": time.time(),
             "offset": self.vsd.file_position, "machine_position": machine[:4],
             "gcode_position": gcode_position,
-            "gcode_state": self._save_gcode_state(), "layer_z": self.layer_z,
+            "gcode_state": self.save_gcode_state(), "layer_z": self.layer_z,
             "z_above_layer": None if self.layer_z is None else gcode_position[2] - self.layer_z,
             "position_kind": "commanded_not_measured", "mesh_id": self._mesh_record()[0],
             "corrections": corrections, "warnings": warnings,
             "extruder_target": extruder.get("target", 0.),
-            "bed_target": self._status("heater_bed").get("target", 0.),
+            "bed_target": self.object_status("heater_bed").get("target", 0.),
             "heaters": heaters,
             "excluded_objects": exclusions,
             "fans": fans,
@@ -969,16 +928,21 @@ class Phoenix:
 
         Returns the delay before the next tick.
         """
-        if (self.reason == "recovery_off"
-                and getattr(self.vsd, "current_file", None) is not self.recovery_off_file):
+        current = getattr(self.vsd, "current_file", None)
+        if self.unsupported_file is not None and current is not self.unsupported_file:
             self._unsupported_print_ended()
         if self.start_file is not None and not self.busy:
             self._retry_start()
+        if self._recovering():
+            if self.reason != "print_error" or current is not self.active_file or not self.vsd.is_active():
+                self.recovery.watch(self.reactor.monotonic())
+                return self.interval
+            self._record_again()
         if not self.active:
             return self.interval
         if self.writer.error:
             self.writer.submit(self.job)
-        state = self._status("print_stats").get("state")
+        state = self.object_status("print_stats").get("state")
         if state in ("complete", "cancelled"):
             self._finish(state)
             return self.interval
@@ -990,7 +954,7 @@ class Phoenix:
             return self.interval
         # Exclusions made while paused or inside an excluded object get no
         # checkpoint; keep the newest list on the job so recovery has it.
-        excluded = list(self._status("exclude_object").get("excluded_objects") or [])
+        excluded = list(self.object_status("exclude_object").get("excluded_objects") or [])
         if excluded != self.job.get("excluded_latest", []):
             self.job["excluded_latest"] = excluded
             self.writer.submit(self.job)
@@ -998,11 +962,11 @@ class Phoenix:
             # The pause macro parks the head away from the last checkpoint.
             # A power loss now must start from the paused position.
             if not self.gcode.get_mutex().test():
-                self._note_paused_position(list(self.toolhead.get_position())[:4])
+                self.note_head_position(list(self.toolhead.get_position())[:4])
             return self.interval
         # Printing again: the head is back at the print. Clear at once, not only
         # on the next successful checkpoint.
-        self._note_paused_position(None)
+        self.note_head_position(None)
         if not self.vsd.is_active() or not self._boundary_reachable():
             return BOUNDARY_RETRY
         with self.gcode.get_mutex():
@@ -1034,15 +998,16 @@ class Phoenix:
                 and current is not self.active_file)
 
     def _print_failed(self):
-        if not self.job.get("checkpoints"):
-            self._block("The print stopped before Phoenix saved a recovery point. "
-                        "Start a new print or discard this recovery.")
-            return
-        self.active = False
-        self.phase, self.reason = "detected", "print_error"
-        self._event("interrupted")
+        self._offer_recovery("print_error")
 
-    def _note_paused_position(self, position):
+    def _record_again(self):
+        """The file goes on after an error (M24): it is the running print again."""
+        self._drop_recovery()
+        self.job["recovery"] = None
+        self.active, self.state, self.reason = True, "recording", ""
+        self.event("recording_started")
+
+    def note_head_position(self, position):
         if self.job.get("paused_position") != position:
             self.job["paused_position"] = position
             self.writer.submit(self.job)
@@ -1073,7 +1038,7 @@ class Phoenix:
         Klipper builds a new list for every change. A bad definition is optional
         data and must not cost the checkpoint.
         """
-        definitions = self._status("exclude_object").get("objects")
+        definitions = self.object_status("exclude_object").get("objects")
         if not definitions or definitions is self.objects_seen:
             return
         self.objects_seen = definitions
@@ -1090,43 +1055,46 @@ class Phoenix:
 
     def _finish(self, phase):
         recording, self.active = self.active, False
+        if self.recovery:
+            self.recovery.halt()
+
         def close_record():
             self.writer.drain()
             self.journal.terminal(phase)
             self.journal.clear_fence()
         try:
-            self._restore_idle_timeout()
             run_disk_task(self.reactor, close_record)
         except Exception:
             # Not closed on disk: while recording, the next sample tries again.
             self.active = recording
             raise
-        self.phase, self.job = "idle", None
-        self.validation_issue = None
-        self.config_accepted, self.prepared_config = False, None
-        self._event(phase)
+        self._drop_recovery()
+        self.state, self.job = "idle", None
+        self.event(phase)
 
-    def _require(self, gcmd, phases):
+    def _drop_recovery(self):
+        if self.recovery:
+            self.recovery.close()
+            self.recovery = None
+            if self.prompt_open:
+                self._close_prompt()
+
+    def _require_free(self, gcmd):
         if self.demo["phase"] != "off":
             raise gcmd.error("Finish the Phoenix demo before using setup, recovery or starting a print.")
-        if self.busy:
+        if self.busy or self.recovery and self.recovery.busy:
             raise gcmd.error("Phoenix is still working. Wait for the current step to finish.")
-        if self.phase not in phases:
-            if self.phase == "idle":
-                message = "There is no interrupted print to recover. Phoenix records automatically when you print."
-            elif self.phase == "recording":
-                message = "A print is already being recorded. Recovery controls are only for interrupted prints."
-            elif self.phase == "blocked":
-                message = "Recovery needs attention. " + (self.error or "Open PHOENIX_RECOVERY for details.")
-            elif phases == ("prepared",):
-                message = "Open PHOENIX_RECOVERY and finish the checks and parking step before resuming."
-            elif phases == ("idle",):
-                message = "Finish or discard the interrupted-print recovery before changing setup or starting another print."
-            else:
-                message = "This step is not available now. Open PHOENIX_RECOVERY to see the next action."
-            raise gcmd.error(message)
         if not self.writer:
             raise gcmd.error(self.error or "Phoenix is not ready")
+
+    def _recovery_for(self, gcmd):
+        """The recovery that a command is meant for."""
+        self._require_free(gcmd)
+        if self._recovering():
+            return self.recovery
+        if self.phase == "blocked":
+            raise gcmd.error("Recovery needs attention. " + (self.error or ""))
+        raise gcmd.error("There is no interrupted print to recover. Phoenix records automatically when you print.")
 
     def _disable_recording(self, message):
         """This printer is not supported: say so once and leave the print alone.
@@ -1134,17 +1102,14 @@ class Phoenix:
         An interrupted print that waits for recovery stays on disk and returns
         after this one.
         """
-        self.recovery_off_file = getattr(self.vsd, "current_file", None)
-        if self.reason != "recovery_off":
-            self.before_off = (self.phase, self.reason, self.error)
-        self.phase, self.reason = "blocked", "recovery_off"
+        self.unsupported_file = getattr(self.vsd, "current_file", None)
         self.error = "Phoenix: recovery off for this print. %s." % message
-        self._event("recovery_disabled")
+        self.event("recovery_disabled")
         self._safe_notice(self.error + " Phoenix has not cancelled the print.")
 
     def _unsupported_print_ended(self):
-        self.phase, self.reason, self.error = self.before_off
-        self._event("complete")
+        self.unsupported_file, self.error = None, None
+        self.event("complete")
 
     def _warn_optional(self, key, exc):
         if key not in self.optional_warnings:
@@ -1173,16 +1138,16 @@ class Phoenix:
                 complete = False
         return values, complete
 
-    def _check_supported(self):
+    def check_supported(self):
         """The only reasons for never recording: recovery could not move this printer."""
-        settings = self._settings()
+        settings = self.settings()
         # Kalico's limited_* variants only cap per-axis acceleration.
         if settings.get("printer", {}).get("kinematics") not in (
                 "cartesian", "corexy", "limited_cartesian", "limited_corexy"):
-            raise ValueError("Phoenix supports Cartesian and CoreXY printers")
+            raise HardStop("unsupported_printer", "Phoenix supports Cartesian and CoreXY printers")
         for section in settings:
             if section.split(" ")[0] in ("dual_carriage", "extruder1"):
-                raise ValueError("Unsupported recovery configuration: " + section)
+                raise HardStop("unsupported_printer", "Unsupported recovery configuration: " + section)
 
     def cmd_START(self, gcmd):
         if not self.vsd.is_cmd_from_sd() or not self.vsd.file_path():
@@ -1190,11 +1155,11 @@ class Phoenix:
         current = getattr(self.vsd, "current_file", None)
         # A second hook in the same open print is not a new print, even when
         # the slicer and PRINT_START both contain PHOENIX_START.
-        if current is not None and (current in (self.recovery_off_file, self.start_file)
+        if current is not None and (current in (self.unsupported_file, self.start_file)
                                     or self.active and current is self.active_file):
             return
         try:
-            self._check_supported()
+            self.check_supported()
         except ValueError as exc:
             self._disable_recording(str(exc))
             return
@@ -1209,20 +1174,19 @@ class Phoenix:
         replace_recovery = self.job is not None
         # Copy all Klipper-owned state before yielding. The worker sees no APIs.
         path, root = self.vsd.file_path(), self.vsd.sdcard_dirname
-        settings = copy.deepcopy(self._settings())
+        settings = copy.deepcopy(self.settings())
         metadata = {"id": uuid.uuid4().hex, "phase": "recording", "checkpoints": [],
                     "started_at": time.time(), "version": VERSION}
-        self.active, self.busy, self.phase = False, True, "starting"
+        self.active, self.busy, self.state = False, True, "starting"
+        self._drop_recovery()
         self.demo = {"phase": "off"}
-        self._event("recording_initializing")
+        self.event("recording_initializing")
         timings = {"replaced_recovery": replace_recovery}
         started = time.monotonic()
         logging.info("Phoenix startup begin: version=%s replace=%s", VERSION, replace_recovery)
 
         def open_job():
-            if self.writer is None:
-                self.journal = Journal.replace_damaged(self.directory)
-                self.writer = JournalWriter(self.journal)
+            self._open_journal()
             return initialize_recording(self.writer, self.journal, path, root, metadata,
                                         settings, replace_recovery, timings)
         try:
@@ -1241,35 +1205,36 @@ class Phoenix:
             # This print is over before anything was recorded.
             self._finish("not_started")
             return
-        self.active, self.phase, self.layer_z = True, "recording", None
+        self.active, self.state, self.layer_z = True, "recording", None
         self.active_file = current
-        self._event("recording_started")
+        self.event("recording_started")
         if replace_recovery:
-            self._restore_idle_timeout()
-            self.gcode.respond_raw("// action:prompt_end")
             self._safe_notice("New print started. Previous Phoenix recovery was discarded automatically.")
+
+    def _open_journal(self):
+        """Nothing readable was left at startup: set it aside so that recording works."""
+        if self.writer is None:
+            self.journal = Journal.replace_damaged(self.directory)
+            self.writer = JournalWriter(self.journal)
 
     def _reset_recording_state(self):
         self.optional_warnings.clear()
-        self.sample_error, self.retry_delay, self.objects_seen = None, 0., None
-        self.validation_issue, self.reason = None, ""
-        self.selected, self.plan = 0, None
-        self.checks = {key: False for key in CHECKS}
+        self.sample_error, self.retry_delay, self.objects_seen, self.reason = None, 0., None, ""
 
     def _retry_start(self):
         if (getattr(self.vsd, "current_file", None) is self.start_file
-                and self._status("print_stats").get("state") in ("printing", "paused")):
+                and self.object_status("print_stats").get("state") in ("printing", "paused")):
             self._start_recording()
         else:
             self._abandon_start()
 
     def _abandon_start(self):
         self.start_file = None
-        self.phase, self.job = "idle", None
-        self._event("not_started")
+        self.state, self.job = "idle", None
+        self.event("not_started")
 
     def cmd_END(self, gcmd):
-        if self.reason == "recovery_off":
+        if self.unsupported_file is not None:
             self._unsupported_print_ended()
         elif self.start_file is not None:
             self._abandon_start()
@@ -1290,11 +1255,19 @@ class Phoenix:
             self._warn_optional("PHOENIX_LAYER", exc)
 
     def get_status(self, eventtime):
-        # Moonraker may query objects while Klipper still connects to its MCUs.
-        # An exception here shuts the printer down, so answer before klippy:ready.
-        if not self.ready:
-            return {"api_version": 1, "version": VERSION, "phase": "starting", "busy": True,
-                    "recovery_available": False, "error": None}
+        """An exception here would shut the printer down, also in the middle of a print."""
+        status = {"api_version": 1, "version": VERSION, "phase": "starting", "busy": True,
+                  "recovery_available": False, "recovery": None, "error": None}
+        # Moonraker may ask while Klipper still connects to its MCUs.
+        if self.ready:
+            try:
+                status = self._status(eventtime)
+            except Exception as exc:
+                self._warn_optional("status", exc)
+                status.update(phase="blocked", error="Phoenix status failed: %s" % exc)
+        return status
+
+    def _status(self, eventtime):
         points = self.job.get("checkpoints", []) if self.job else []
         summary = [{"id": p["id"], "index": index, "saved_at": p["saved_at"],
                     "offset": p["offset"], "machine_position": p["machine_position"][:3],
@@ -1302,10 +1275,11 @@ class Phoenix:
                     "z_above_layer": p["z_above_layer"],
                     "extruder_target": p.get("extruder_target"),
                     "bed_target": p.get("bed_target"),
-                    "selectable": self._selectable(points[-1], p)}
+                    "selectable": self.selectable(points[-1], p)}
                    for index, p in enumerate(reversed(points))]
         demo = copy.deepcopy(self.demo)
-        demo["home_xy_available"] = self._demo_home_available()
+        demo["home_xy_available"] = (self.homing.mode != "off" if demo["phase"] == "off"
+                                     else bool(demo.pop("home_route", None)))
         demo["home_modes"] = ["keep", "xy"] if demo["home_xy_available"] else ["keep"]
         demo["park_source"] = "saved_profile" if self.profile_ready else "example"
         demo["homed_axes"] = self.toolhead.get_status(eventtime).get("homed_axes", "")
@@ -1317,31 +1291,50 @@ class Phoenix:
         demo["can_start"] = (demo["phase"] == "ready" and self.phase == "idle" and not self.busy
                              and not self.vsd.is_active() and demo["heaters_off"]
                              and all(axis in demo["homed_axes"] for axis in "xyz")
-                             and self._status("print_stats").get("state") not in ("printing", "paused"))
+                             and self.object_status("print_stats").get("state") not in ("printing", "paused"))
+        recovering = self._recovering()
         return {"api_version": 1, "version": VERSION, "phase": self.phase,
-                "revision": self.revision, "busy": self.busy,
-                "recovery_available": self.phase == "detected" and bool(points),
-                "config_review_needed": self._config_review_needed(),
-                "home_xy": self._home_xy_mode(),
+                "revision": self.revision, "busy": self.busy or recovering and self.recovery.busy,
+                "recovery_available": self.phase == "detected",
+                "recovery": self.recovery.status() if self.recovery else None,
+                "config_review_needed": False,
+                "home_xy": self.recovery.home_mode if recovering else self.homing.mode,
                 "job_id": self.job.get("id") if self.job else None,
                 "filename": self.job.get("file", {}).get("relative_path") if self.job else None,
                 "file_size": self.job.get("file", {}).get("size") if self.job else None,
-                "reason": self.reason, "error": self.error,
-                "profile_ready": self.profile_ready, "checks": dict(self.checks),
+                "reason": self.reason, "error": self._shown_error(),
+                "profile_ready": self.profile_ready,
+                "checks": self.recovery.legacy_checks() if recovering else dict.fromkeys(LEGACY_CHECKS, False),
                 "setup": self._setup_status(eventtime),
                 "demo": demo,
                 "analysis": self._analysis(),
                 "startup_timing": copy.deepcopy(self.startup_timing),
-                "selected_index": self.selected, "checkpoints": summary,
-                "assumed_position": self._assumed_position()[:3] if points else None,
-                "plan": copy.deepcopy(self.plan),
+                "selected_index": self.recovery.selected if recovering else 0, "checkpoints": summary,
+                "assumed_position": self._assumed_position()[0],
+                "plan": (copy.deepcopy(self.recovery.plan)
+                         if recovering and self.recovery.stage not in BEFORE_LIFT else None),
                 "recording_warning": self._recording_warning(),
                 "storage_error": self.writer.error if self.writer else self.error,
                 "journal_fallback": self.journal.fallback if self.journal else False,
                 "uncertainties": ["axes_assumed_unchanged", "queued_motion", "z_hop", "sample_gap"],
                 "capabilities": {"z_homing": False, "z_hop": True,
                                  "checkpoint_selection": True, "arbitrary_line_selection": False,
-                                 "automatic_resume": False}}
+                                 "automatic_resume": True}}
+
+    def _shown_error(self):
+        if self.unsupported_file is None and self._recovering():
+            blocker = self.recovery.blocker
+            return blocker["text"] if blocker else self.recovery.error
+        return self.error
+
+    def _assumed_position(self):
+        """Where the head is taken to be, and per axis how that is known."""
+        points = self.job.get("checkpoints") if self.job else None
+        if not points:
+            return None, None
+        if self._recovering():
+            return self.recovery.assumed_position()
+        return list(points[-1]["machine_position"][:3]), dict.fromkeys("xyz", "recorded")
 
     def _recording_warning(self):
         """What a user should know about the recording of the running print."""
@@ -1353,27 +1346,34 @@ class Phoenix:
             return "Checkpoints cannot be saved: %s. Phoenix keeps trying." % self.writer.error
         if self.sample_error:
             return "The last checkpoint was skipped: %s. Phoenix keeps trying." % self.sample_error
-        return " ".join(RECORDING_WARNINGS[code] for code in self.job.get("warnings", [])) or None
+        return " ".join(RECORDED_WARNINGS[code] for code in self.job.get("warnings", [])) or None
 
     def _analysis(self):
         """What a recovery starts from. Everything here is commanded, nothing is measured."""
         points = self.job.get("checkpoints", []) if self.job else []
         latest = points[-1] if points else None
+        position, source = self._assumed_position()
         return {"schema": 2, "applicable": bool(points),
                 "last_checkpoint": ({"id": latest["id"], "saved_at": latest["saved_at"],
                                      "offset": latest["offset"]} if latest else None),
-                "assumed_position": self._assumed_position() if latest else None,
-                "candidate_resume_offset": points[-1-self.selected]["offset"] if latest else None}
+                "assumed_position": position, "position_source": source,
+                "candidate_resume_offset": (self.recovery.point["offset"]
+                                            if latest and self._recovering() else None)}
 
     def cmd_ANALYZE(self, gcmd):
         analysis = self._analysis()
         if gcmd.get_int("DETAILS", 0):
             gcmd.respond_info(json.dumps(analysis, indent=2))
-        elif analysis["applicable"]:
-            gcmd.respond_info("Phoenix: head assumed at X=%.2f Y=%.2f Z=%.2f (commanded, not measured)."
-                              % tuple(analysis["assumed_position"][:3]))
-        else:
+            return
+        if not analysis["applicable"]:
             gcmd.respond_info("Phoenix: no saved print.")
+            return
+        lines = ["Phoenix: head assumed at X=%.2f Y=%.2f Z=%.2f (commanded, not measured)."
+                 % tuple(analysis["assumed_position"])]
+        if self._recovering():
+            lines += [self.recovery.blocker["text"]] if self.recovery.blocker else []
+            lines += self.recovery.warnings.values()
+        gcmd.respond_info("\n".join(lines))
 
     def cmd_STATUS(self, gcmd):
         if gcmd.get_int("DETAILS", 0):
@@ -1386,27 +1386,13 @@ class Phoenix:
                     "starting": "Initializing recovery recording. Disk work is running in the background.",
                     "recording": "Recording the current print. No manual action needed.",
                     "detected": "An interrupted print is available. Open PHOENIX_RECOVERY.",
-                    "prepared": "Printer parked. Clean/prime, then continue from PHOENIX_RECOVERY.",
-                    "blocked": "Recovery needs attention: " + (self.error or "Open PHOENIX_RECOVERY."),
+                    "prepared": "The nozzle is parked. Continue in PHOENIX_RECOVERY.",
+                    "blocked": "Recovery needs attention: " + (self._shown_error() or "Open PHOENIX_RECOVERY."),
                     "preparing": "Preparing the printer for recovery.", "heating": "Waiting for printing temperatures.",
                     "returning": "Returning to the selected print position."}
         gcmd.respond_info(messages.get(self.phase, "Open PHOENIX_RECOVERY to check progress."))
 
-    def cmd_SELECT(self, gcmd):
-        self._require(gcmd, ("detected",))
-        index = gcmd.get_int("INDEX", minval=0)
-        points = self.job["checkpoints"]
-        if index >= len(points):
-            raise gcmd.error("Checkpoint index out of range")
-        if not self._selectable(points[-1], points[-1-index]):
-            raise gcmd.error("That point is on a lower layer. Returning there would lower the nozzle "
-                             "into plastic printed later; choose a point on the current layer.")
-        self.selected = index
-        self.checks = {key: False for key in CHECKS}
-        self._event("selection_changed")
-        self._refresh_prompt(gcmd)
-
-    def _selectable(self, latest, point):
+    def selectable(self, latest, point):
         """Older points must stay on the latest layer (G-code Z, mesh-free)."""
         if point is latest:
             return True
@@ -1416,621 +1402,84 @@ class Phoenix:
             return abs(latest["layer_z"] - point["layer_z"]) <= SELECTION_TOLERANCE
         return point["gcode_position"][2] >= latest["gcode_position"][2] - SELECTION_TOLERANCE
 
-    def cmd_CHECK(self, gcmd):
-        self._require(gcmd, ("detected",))
-        item = gcmd.get("ITEM").lower()
-        if item not in CHECKS:
-            raise gcmd.error("Unknown checklist item")
-        self.checks[item] = bool(gcmd.get_int("VALUE", minval=0, maxval=1))
-        self._event("check_changed")
-        if gcmd.get_int("REFRESH", 0):
-            self.cmd_PROMPT(gcmd)
-
-    def _validate_recovery(self):
-        self.validation_issue = None
-        try:
-            self._validate_recovery_state()
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            self.validation_issue = str(exc)
-            raise
-
-    def _validate_recovery_state(self):
-        self._check_supported()
-        if self.vsd.is_active() or self._status("print_stats").get("state") == "paused":
-            raise ValueError("Another print is active or paused")
-        changes = self._motion_config_changes()
-        if changes is None and not self.config_accepted:
-            raise ValueError(LEGACY_CONFIG_CHANGED)
-        if changes:
-            raise ValueError("Motion settings changed since the saved print (%s). "
-                             "Restore them to recover this print." % ", ".join(changes))
-        points = self.job["checkpoints"]
-        if not self._selectable(points[-1], points[-1-self.selected]):
-            raise ValueError("Selected point is on a lower layer; choose a point on the current layer")
-        self.target = copy.deepcopy(points[-1-self.selected])
-        self.target["mesh"] = self._point_mesh(self.target)
-        self.source_path = verify_file(self.job["file"], self.vsd.sdcard_dirname,
-                                       self.target["offset"])
-        expected = set(self._save_gcode_state())
-        if set(self.target["gcode_state"]) != expected:
-            raise ValueError("Klipper G-code state format changed; recovery refused")
-        if not SAFE_NAME.fullmatch(self.target["mesh"].get("profile_name") or "none"):
-            raise ValueError("Mesh profile name must contain only letters, numbers, _, . or -")
-        for name in self.target.get("heaters", {}):
-            if not SAFE_NAME.fullmatch(name):
-                raise ValueError("Unsupported heater name: " + name)
-        excluded = self._recorded_exclusions()
-        if excluded and self.printer.lookup_object("exclude_object", None) is None:
-            raise ValueError("Recorded excluded objects need [exclude_object]")
-        if any(not OBJECT_NAME.fullmatch(name) for name in excluded):
-            raise ValueError("Excluded object name cannot be restored safely")
-        latest, self.position_source = self._assumed_latest()
-        status = self.toolhead.get_status(self.reactor.monotonic())
-        max_z = self.job.get("max_z")
-        if max_z is None:
-            max_z = max(point["machine_position"][2] for point in points)
-        self.plan = recovery_plan(latest, self.target, self.clearance, self.park,
-                                  (status["axis_minimum"], status["axis_maximum"]), max_z=max_z)
-        self.plan["position_source"] = dict(self.position_source)
-
-    def _config_review_needed(self):
-        if not self.job or self.config_accepted or self.phase != "detected":
-            return False
-        # Config settings are fixed until Klipper restarts: compute once per job.
-        if self.review_cache is None or self.review_cache[0] != self.job.get("id"):
-            try:
-                needed = self._motion_config_changes() is None
-            except Exception:
-                needed = False
-            self.review_cache = (self.job.get("id"), needed)
-        return self.review_cache[1]
-
-    def _motion_config_changes(self):
-        """[] when nothing that moves the machine changed; None for old records."""
-        settings = self._settings()
-        if digest(settings) == self.job["config_hash"]:
-            return []
-        saved = self.job.get("motion_config")
-        if saved is None:
-            return None
-        now = motion_settings(settings)
-        return sorted(key for key in set(saved) | set(now) if saved.get(key) != now.get(key))
-
-    def _assumed_position(self):
-        # Same source PREPARE will use, so interfaces show the real starting point.
-        if self.phase == "detected":
-            return list(self._assumed_latest()[0]["machine_position"])
-        return list(self.job["checkpoints"][-1]["machine_position"])
-
-    def _assumed_latest(self):
-        """Per axis: live position if still homed, else paused, else recorded."""
-        latest = copy.deepcopy(self.job["checkpoints"][-1])
-        source = {axis: "recorded" for axis in "xyz"}
-        paused = self.job.get("paused_position")
-        if paused:
-            latest["machine_position"][:3] = list(paused)[:3]
-            source = {axis: "paused" for axis in "xyz"}
-        homed = self.toolhead.get_status(self.reactor.monotonic()).get("homed_axes", "")
-        live = list(self.toolhead.get_position())
-        for index, axis in enumerate("xyz"):
-            if axis in homed:
-                latest["machine_position"][index] = live[index]
-                source[axis] = "live"
-        return latest, source
-
-    def _mesh_matches(self):
-        current = self._mesh()
-        saved = self.target["mesh"]
-        return digest({key: current.get(key) for key in saved}) == digest(saved)
-
-    def _restore_mesh(self):
-        mesh = self.printer.lookup_object("bed_mesh", None)
-        saved = self.target["mesh"]
-        if mesh:
-            profile = saved.get("profile_name")
-            params = saved.get("mesh_params")
-            if params:
-                # Rebuild the recorded grid in memory; never probe or SAVE_CONFIG.
-                from .bed_mesh import ZMesh
-                rebuilt = ZMesh(copy.deepcopy(params), profile)
-                points = saved["raw_probed_matrix"]
-                grid = saved["raw_mesh_matrix"]
-                for matrix, rows, cols in (
-                        (points, params["y_count"], params["x_count"]),
-                        (grid, rebuilt.mesh_y_count, rebuilt.mesh_x_count)):
-                    if (len(matrix) != rows or any(len(row) != cols for row in matrix)
-                            or any(not math.isfinite(v) for row in matrix for v in row)):
-                        raise ValueError("Recorded bed mesh grid is invalid; recovery stopped")
-                rebuilt.build_mesh(copy.deepcopy(points))
-                # Preserve zero-reference adjustment and full precision as recorded.
-                rebuilt.mesh_matrix = copy.deepcopy(grid)
-                actual = {
-                    "profile_name": rebuilt.get_profile_name(),
-                    "mesh_min": [params["min_x"], params["min_y"]],
-                    "mesh_max": [params["max_x"], params["max_y"]],
-                    "probed_matrix": rebuilt.get_probed_matrix(),
-                    "mesh_matrix": rebuilt.get_mesh_matrix(),
-                    "mesh_params": rebuilt.get_mesh_params(),
-                    "raw_probed_matrix": rebuilt.probed_matrix,
-                    "raw_mesh_matrix": rebuilt.mesh_matrix,
-                }
-                # 0.4.11 records also carry the rounded status matrices; 0.4.12
-                # stores raw data only. Compare exactly the recorded fields.
-                actual = {key: actual.get(key) for key in saved}
-                if digest(actual) != digest(saved):
-                    raise ValueError("Recorded bed mesh could not be reproduced exactly; recovery stopped")
-                mesh.set_mesh(rebuilt)
-            elif profile:
-                if profile not in self._status("bed_mesh").get("profiles", {}):
-                    raise ValueError("This older recovery record needs a bed mesh profile that "
-                                     "was lost on restart. It cannot be restored safely. "
-                                     "New prints record the complete mesh; do not probe over this print.")
-                self.gcode.run_script_from_command("BED_MESH_PROFILE LOAD=" + profile)
-            else:
-                self.gcode.run_script_from_command("BED_MESH_CLEAR")
-        if not self._mesh_matches():
-            raise ValueError("Saved bed mesh is unavailable or changed; do not re-probe over the print")
-
-    def _z_frame(self):
-        """Logical Z and each Z stepper's commanded travel, after queued moves."""
-        self.toolhead.wait_moves()
-        flush = getattr(self.toolhead, "flush_step_generation", None)
-        if flush is not None:
-            # Steps exist once moves ran; flushing makes that explicit (as
-            # Klipper's own set_position does) and holds in batch mode too.
-            flush()
-        try:
-            steppers = [s for s in self.toolhead.get_kinematics().get_steppers()
-                        if s.get_name().startswith("stepper_z")]
-            travel = [s.get_mcu_position() * s.get_step_dist() for s in steppers]
-        except Exception:
-            travel = []
-        return self.toolhead.get_position()[2], travel
-
-    def _checked_xy_homing_z(self, before, lift_z):
-        """Z after an XY homing routine. Refuse a lost, lowered or rewritten Z.
-
-        homing_override set_position_z rewrites Z on every G28 without moving
-        it; only the Z stepper travel shows whether the coordinate still holds.
-        """
-        if "z" not in self.toolhead.get_status(self.reactor.monotonic())["homed_axes"]:
-            raise ValueError("XY homing cleared the Z position")
-        z, travel = self._z_frame()
-        z0, travel0 = before
-        if travel and len(travel) == len(travel0):
-            if any(abs((t1 - t0) - (z - z0)) > 0.02 for t0, t1 in zip(travel0, travel)):
-                raise ValueError("XY homing rewrote the Z position (homing_override set_position_z?)")
-        elif abs(z - lift_z) > 0.01:
-            raise ValueError("XY homing changed Z")
-        if z < lift_z - 0.01:
-            raise ValueError("XY homing lowered Z")
-        return z
-
-    def _set_position(self, xyz):
-        """What SET_KINEMATIC_POSITION does, without needing [force_move]. Nothing moves."""
-        self.toolhead.get_last_move_time()
-        position = list(xyz) + list(self.toolhead.get_position())[3:]
-        axes = inspect.signature(self.toolhead.set_position).parameters["homing_axes"].default
-        # Klipper before 2025 names the axes by number.
-        self.toolhead.set_position(position, homing_axes="xyz" if isinstance(axes, str) else (0, 1, 2))
-
     def _move_machine(self, xyz, speed):
-        if self.phase == "blocked":
-            raise ValueError(self.error)
         position = list(self.toolhead.get_position())
         position[:3] = xyz
         self.toolhead.move(position, speed)
         self.toolhead.wait_moves()
         self.move.reset_last_position()
-        if self.phase == "blocked":
-            raise ValueError(self.error)
 
-    def cmd_PREPARE(self, gcmd):
-        self._require(gcmd, ("detected",))
-        if not self.profile_ready:
-            raise gcmd.error("Open PHOENIX_SETUP to review/save the park profile (profile_ready is false)")
-        if not all(self.checks.values()):
-            raise gcmd.error("Complete every Phoenix checklist item first")
-        if gcmd.get_int("ACCEPT_CONFIG", 0):
-            self.config_accepted = True
-        home_mode = self._home_xy_mode()
-        if home_mode == "needs_choice":
-            raise gcmd.error(self._message(HOME_XY_CHOICE))
-        self.busy = True
-        motion_fenced = False
-        try:
-            self.writer.flush()
-            self._validate_recovery()
-            try:
-                self._restore_mesh()
-            except Exception as exc:
-                self.validation_issue = str(exc)
-                raise
-            self._extend_idle_timeout()
-            self.prepared_config = self._config_hash()
-            self.journal.fence_motion()
-            motion_fenced = True
-            self.phase = "preparing"
-            self._event("preparing")
-            xyz = self.plan["assumed"]
-            self._set_position(xyz)
-            self._move_machine(self.plan["lift"], self.z_speed)
-            if home_mode != "off":
-                before = self._z_frame()
-                if self.home_xy is not None:
-                    self.home_xy.run_gcode_from_command()
-                else:
-                    self.gcode.run_script_from_command("G28 X Y")
-                # A safe_z_home z_hop may lift higher: travel there, lower at park.
-                z = self._checked_xy_homing_z(before, self.plan["lift"][2])
-                # Homing macros may clear the mesh (BED_MESH_CLEAR); RESUME needs it back.
-                if not self._mesh_matches():
-                    self._restore_mesh()
-                if z > self.plan["lift"][2] + 0.01:
-                    self._move_machine(list(self.plan["park"][:2]) + [z], self.travel_speed)
-            self._move_machine(self.plan["park"], self.travel_speed)
-            self.phase = "prepared"
-            self._event("prepared")
-            gcmd.respond_info("Phoenix parked. Heat with PHOENIX_HEAT, prime with PHOENIX_PRIME LENGTH=10, "
-                              "clean the nozzle without moving axes, then PHOENIX_RESUME CLEANED=1 PATH_CLEAR=1. "
-                              "Z was not homed.")
-            if self.plan.get("clearance_reduced"):
-                gcmd.respond_info("Phoenix: Z clearance reduced to %.1f mm by the Z travel limit."
-                                  % self.plan["clearance"])
-        except Exception as exc:
-            if motion_fenced:
-                self._block(str(exc))
-            self.busy = False
-            shown = self.phase == "blocked" or self.validation_issue == str(exc)
-            self._refresh_prompt(gcmd, None if shown else str(exc))
-            raise gcmd.error(self._message(exc))
-        finally:
-            self.busy = False
-        self._refresh_prompt(gcmd)
+    def recording_resumed(self):
+        """The recovered print runs: record it like any other."""
+        self.active, self.state = True, "recording"
+        self.active_file = getattr(self.vsd, "current_file", None)
+        self.writer.submit(self.job)
+        self.restore_idle_timeout()
+        self.event("resumed")
+        if self.prompt_open:
+            self._close_prompt()
+        self._safe_notice("Phoenix: print resumed.")
 
-    def _message(self, exc):
-        return "Phoenix %s: %s" % (VERSION, exc)
+    # Recovery commands. Recovery decides whether a step is possible now.
 
-    def _refresh_prompt(self, gcmd, notice=None):
-        if gcmd.get_int("REFRESH", 0):
-            self.notice = notice
-            self.cmd_PROMPT(gcmd)
+    def cmd_RECOVER(self, gcmd):
+        self._recovery_for(gcmd).recover(gcmd.get("MODE", "GUIDED").upper(), bool(gcmd.get_int("CONFIRM", 0)))
 
-    def _available_heaters(self, point):
-        for name, value in point.get("heaters", {}).items():
-            if self.printer.lookup_object("heater_generic " + name, None) is None:
-                self._warn_optional("heater_generic " + name, "no longer configured")
-                continue
-            yield name, value
+    def cmd_CHECK(self, gcmd):
+        self._recovery_for(gcmd).check(gcmd.get("ITEM"), bool(gcmd.get_int("VALUE", minval=0, maxval=1)))
 
-    def _restore_process(self):
-        target = self.target
-        bed = self.printer.lookup_object("heater_bed", None)
-        if bed:
-            self.gcode.run_script_from_command("M140 S%.3f" % target["bed_target"])
-        for name, value in self._available_heaters(target):
-            self.gcode.run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.3f" % (name, value))
-        # Bed first: the nozzle must not ooze at park after "cleaned" was confirmed.
-        if bed and target["bed_target"]:
-            self.gcode.run_script_from_command("M190 S%.3f" % target["bed_target"])
-            if self.bed_soak:
-                self.gcode.run_script_from_command("G4 P%d" % round(self.bed_soak * 1000.))
-        self.gcode.run_script_from_command("M104 S%.3f" % target["extruder_target"])
-        self.gcode.run_script_from_command("M109 S%.3f" % target["extruder_target"])
-        self.gcode.run_script_from_command("SET_PRESSURE_ADVANCE ADVANCE=%.9f SMOOTH_TIME=%.9f" %
-                                          (target["pressure_advance"], target["smooth_time"]))
-        keys = {"max_velocity": "VELOCITY", "max_accel": "ACCEL",
-                "square_corner_velocity": "SQUARE_CORNER_VELOCITY",
-                "minimum_cruise_ratio": "MINIMUM_CRUISE_RATIO",
-                "max_accel_to_decel": "ACCEL_TO_DECEL"}
-        params = " ".join("%s=%.9f" % (keys[key], value)
-                          for key, value in target["motion_limits"].items())
-        if params:
-            self.gcode.run_script_from_command("SET_VELOCITY_LIMIT " + params)
-        for name, value in target["fans"].items():
-            if name == "fan":
-                if self.printer.lookup_object("fan", None):
-                    self.gcode.run_script_from_command("M106 S%.6f" % (value * 255.))
-            else:
-                if self.printer.lookup_object(name, None) is None:
-                    self._warn_optional(name, "no longer configured")
-                    continue
-                fan_name = name.split(" ", 1)[1]
-                if not SAFE_NAME.fullmatch(fan_name):
-                    raise ValueError("Unsupported generic fan name")
-                self.gcode.run_script_from_command("SET_FAN_SPEED FAN=%s SPEED=%.9f" % (fan_name, value))
+    def cmd_SELECT(self, gcmd):
+        self._recovery_for(gcmd).select(gcmd.get_int("INDEX", minval=0))
 
-    def _object_definitions(self):
-        """Recorded EXCLUDE_OBJECT_DEFINE data that can be replayed safely."""
-        result = []
-        for obj in self.job.get("objects") or []:
-            try:
-                name = obj["name"]
-                if not isinstance(name, str) or not OBJECT_NAME.fullmatch(name):
-                    continue
-                args = ["NAME=" + name]
-                if obj.get("center") is not None:
-                    center = [float(v) for v in obj["center"]]
-                    if len(center) != 2 or not all(math.isfinite(v) for v in center):
-                        continue
-                    args.append("CENTER=%r,%r" % tuple(center))
-                if obj.get("polygon") is not None:
-                    polygon = [[float(v) for v in point] for point in obj["polygon"]]
-                    if any(len(point) != 2 or not all(math.isfinite(v) for v in point)
-                           for point in polygon):
-                        continue
-                    args.append("POLYGON=" + json.dumps(polygon, separators=(",", ":")))
-                result.append(" ".join(args))
-            except (KeyError, TypeError, ValueError):
-                continue
-        return result
+    def cmd_LIFT(self, gcmd):
+        self._recovery_for(gcmd).lift()
 
-    def _recorded_exclusions(self):
-        # An excluded object stays excluded, also when an older point is chosen.
-        names = list(self.target.get("excluded_objects", []))
-        for name in self.job.get("excluded_latest") or []:
-            if name not in names:
-                names.append(name)
-        return names
-
-    def _restore_objects(self):
-        # _reset_file cleared exclude_object state. Define the objects again so
-        # interfaces can still exclude them, then re-apply recorded exclusions.
-        excluded = self._recorded_exclusions()
-        if self.printer.lookup_object("exclude_object", None) is None:
-            return
-        try:
-            # Optional: only the object list in interfaces depends on these.
-            for definition in self._object_definitions():
-                self.gcode.run_script_from_command("EXCLUDE_OBJECT_DEFINE " + definition)
-        except Exception:
-            logging.exception("Phoenix could not define objects again")
-        for name in excluded:
-            self.gcode.run_script_from_command("EXCLUDE_OBJECT NAME=%s" % name)
-        exclude = self.printer.lookup_object("exclude_object")
-        if getattr(exclude, "next_transform", None) is not None and                 hasattr(exclude, "initial_extrusion_moves"):
-            # Klipper never skips the first 5 extrusion moves after its transform
-            # loads (start-of-print priming). Mid-print, that would print part of
-            # an excluded object, so the exclusion must apply immediately.
-            exclude.initial_extrusion_moves = 0
-
-    def cmd_RESUME(self, gcmd):
-        self._require(gcmd, ("prepared",))
-        if gcmd.get_int("CLEANED", 0) != 1 or gcmd.get_int("PATH_CLEAR", 0) != 1:
-            raise gcmd.error("Confirm CLEANED=1 PATH_CLEAR=1 before returning to the print")
-        self.busy = True
-        try:
-            # Refusals here leave the position known: stay prepared, keep the fence.
-            self._check_supported()
-            verify_file(self.job["file"], self.vsd.sdcard_dirname, self.target["offset"])
-            if self.vsd.is_active():
-                raise ValueError("Another print is active")
-            if self.prepared_config is not None and self._config_hash() != self.prepared_config:
-                raise ValueError("Configuration changed during preparation")
-            if not self._mesh_matches():
-                raise ValueError("Mesh changed during preparation")
-            if "xyz" != self.toolhead.get_status(self.reactor.monotonic())["homed_axes"]:
-                raise ValueError("Axes are no longer homed")
-            pos = self.toolhead.get_position()
-            if any(abs(pos[i] - self.plan["park"][i]) > 0.01 for i in range(3)):
-                raise ValueError("The toolhead is not at the Phoenix park point (X=%.2f Y=%.2f Z=%.2f). "
-                                 "Move it back to the park point before resuming."
-                                 % tuple(self.plan["park"]))
-        except Exception as exc:
-            self.busy = False
-            self._refresh_prompt(gcmd, str(exc))
-            raise gcmd.error(self._message(exc))
-        try:
-            self.phase = "heating"
-            self._event("heating")
-            self._restore_process()
-            if self.phase == "blocked":
-                raise ValueError(self.error)
-            self.phase = "returning"
-            self._event("returning")
-            self._move_machine(self.plan["above_target"], self.travel_speed)
-            self._move_machine(self.plan["target"], self.z_speed)
-            self.move.saved_states["__PHOENIX_RESUME"] = copy.deepcopy(self.target["gcode_state"])
-            self.gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=__PHOENIX_RESUME MOVE=0")
-            # Use the virtual-SD loader, but never run PRINT_START or the file prefix.
-            # Private API is isolated here and exercised by adapter tests.
-            self.vsd._reset_file()
-            self.vsd._load_file(gcmd, self.job["file"]["relative_path"], check_subdirs=True)
-            self.vsd.file_position = self.target["offset"]
-            self.vsd.next_file_position = self.target["offset"]
-            self._restore_objects()
-            self.job["paused_position"] = None
-            pause = self.printer.lookup_object("pause_resume", None)
-            if pause:
-                self.gcode.run_script_from_command("CLEAR_PAUSE")
-            # New baseline before removing the fence. Keep only selected and earlier
-            # history so a second recovery cannot jump forward to the abandoned tail.
-            self.job["checkpoints"] = self.job["checkpoints"][:len(self.job["checkpoints"])-self.selected]
-            self.writer.flush()
-            self.journal.save(self.job)
-            self.journal.save(self.job)
-            self.journal.clear_fence()
-            self.selected = 0
-            self.active, self.phase = True, "recording"
-            self.active_file = getattr(self.vsd, "current_file", None)
-            self.checks = {key: False for key in CHECKS}
-            self._restore_idle_timeout()
-            self.vsd.do_resume()
-            self._event("resumed")
-            self.gcode.respond_raw("// action:prompt_end")
-        except Exception as exc:
-            self._block(str(exc))
-            self.busy = False
-            self._refresh_prompt(gcmd)
-            raise gcmd.error(self._message(exc))
-        finally:
-            self.busy = False
-
-    def _heat_point(self):
-        return self.job["checkpoints"][-1-self.selected]
+    cmd_PREPARE = cmd_LIFT
 
     def cmd_HEAT(self, gcmd):
-        self._require(gcmd, ("detected", "prepared"))
-        point = self._heat_point()
-        bed_on, hotend_on = gcmd.get_int("BED", 1), gcmd.get_int("HOTEND", 1)
-        wait = gcmd.get_int("WAIT", 0)
-        bed = self.printer.lookup_object("heater_bed", None)
-        done = []
-        self.busy = True
-        try:
-            # Heaters may stay on while the user cleans; keep Klipper from cutting motors.
-            self._extend_idle_timeout()
-            if bed_on and bed and point.get("bed_target"):
-                self.gcode.run_script_from_command("M140 S%.3f" % point["bed_target"])
-                done.append("bed %.0f C" % point["bed_target"])
-            if bed_on:
-                for name, value in self._available_heaters(point):
-                    if SAFE_NAME.fullmatch(name) and value:
-                        self.gcode.run_script_from_command(
-                            "SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.3f" % (name, value))
-                        done.append("%s %.0f C" % (name, value))
-            if hotend_on and point.get("extruder_target"):
-                self.gcode.run_script_from_command("M104 S%.3f" % point["extruder_target"])
-                done.append("nozzle %.0f C" % point["extruder_target"])
-            if wait:
-                if bed_on and bed and point.get("bed_target"):
-                    self.gcode.run_script_from_command("M190 S%.3f" % point["bed_target"])
-                if hotend_on and point.get("extruder_target"):
-                    self.gcode.run_script_from_command("M109 S%.3f" % point["extruder_target"])
-        except Exception as exc:
-            self.busy = False
-            self._refresh_prompt(gcmd, str(exc))
-            raise gcmd.error(self._message(exc))
-        finally:
-            self.busy = False
-        gcmd.respond_info("Phoenix: heating to saved temperatures: " + (", ".join(done) or "nothing saved"))
-        self._refresh_prompt(gcmd)
+        self._recovery_for(gcmd).heat()
 
     def cmd_PRIME(self, gcmd):
-        self._require(gcmd, ("prepared",))
-        length = gcmd.get_float("LENGTH", 10.)
-        if not math.isfinite(length) or length == 0 or abs(length) > 50:
-            raise gcmd.error("Choose LENGTH between -50 and 50 mm (negative retracts)")
-        self.busy = True
-        try:
-            # Extruder only; XYZ stay at the park point checked by PHOENIX_RESUME.
-            self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=__PHOENIX_PRIME")
-            try:
-                self.gcode.run_script_from_command("M83")
-                self.gcode.run_script_from_command("G1 E%.3f F240" % length)
-            finally:
-                self.gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=__PHOENIX_PRIME")
-        except Exception as exc:
-            self.busy = False
-            self._refresh_prompt(gcmd, str(exc))
-            raise gcmd.error(self._message(exc))
-        finally:
-            self.busy = False
-        self._refresh_prompt(gcmd)
+        self._recovery_for(gcmd).prime(gcmd.get_float("LENGTH", 10.))
+
+    def cmd_RESUME(self, gcmd):
+        self._recovery_for(gcmd).resume()
+
+    def cmd_CANCEL(self, gcmd):
+        self._recovery_for(gcmd).cancel()
 
     def cmd_DISCARD(self, gcmd):
-        self._require(gcmd, ("idle", "detected", "blocked", "prepared"))
-        if self.vsd.is_active():
-            raise gcmd.error("Cannot discard while printing")
+        self._open_journal()
+        self._require_free(gcmd)
         if gcmd.get_int("CONFIRM", 0) != 1:
             raise gcmd.error("Use PHOENIX_DISCARD CONFIRM=1 to forget this recovery")
-        try:
-            self._finish("discarded")
-            self.error = None
-            self.gcode.respond_raw("// action:prompt_end")
-        except Exception as exc:
-            raise gcmd.error(str(exc))
+        self._finish("discarded")
+        self.error = None
 
     def cmd_PROMPT(self, gcmd):
+        self._show_recovery_prompt(view=gcmd.get("VIEW", "").lower())
+
+    def cmd_CLOSE_PROMPT(self, gcmd):
+        self._close_prompt()
+
+    def _close_prompt(self):
+        self.prompt_open = False
+        self.gcode.respond_raw("// action:prompt_end")
+
+    def _show_recovery_prompt(self, notice=None, view=""):
         # Standard action:prompt protocol; no separate web server or UI dependency.
-        send = lambda value: self.gcode.respond_raw("// action:prompt_" + value)
-        notice, self.notice = self.notice, None
-        if gcmd.get_int("DISCARD", 0) and self.phase in ("detected", "prepared", "blocked"):
-            send("begin Phoenix %s - discard recovery?" % VERSION)
-            send("text Forget this interrupted print. The printer does not move and heater targets are not changed.")
-            send("button Yes, discard recovery|PHOENIX_DISCARD CONFIRM=1|error")
-            send("footer_button Back|PHOENIX_PROMPT|secondary")
-            send("show")
-            return
-        send("begin Phoenix %s - print recovery" % VERSION)
-        if notice:
-            send("text Error: " + notice)
-        discard = "button Discard recovery...|PHOENIX_PROMPT DISCARD=1|error"
-        if self.phase == "detected":
-            points = self.job["checkpoints"]
-            point = points[-1-self.selected]
-            send("text Interrupted print: %s. Power loss or restart may be the cause."
-                 % self.job.get("file", {}).get("relative_path", "unknown file"))
-            send("text Resume point: X=%.1f Y=%.1f Z=%.2f. Saved temperatures: nozzle %.0f C, bed %.0f C."
-                 % (tuple(point["machine_position"][:3]) + (point.get("extruder_target") or 0.,
-                                                         point.get("bed_target") or 0.)))
-            if self.job.get("paused_position"):
-                send("text The print was paused when it stopped; Phoenix starts from the paused head position.")
-            send("text " + PREPARE_TEXT[self._home_xy_mode()])
-            send("text Saved positions are estimates; Z-hop and queued moves may differ.")
-            if self.validation_issue:
-                send("text " + self.validation_issue)
-            choices = [i for i in range(len(points)) if self._selectable(points[-1], points[-1-i])][:4]
-            if len(choices) > 1:
-                send("text Resume from (same layer only):")
-                send("button_group_start")
-                for index in choices:
-                    age = points[-1]["saved_at"] - points[-1-index]["saved_at"]
-                    label = "Latest" if index == 0 else "%.0f s earlier" % age
-                    send("button %s%s|PHOENIX_SELECT INDEX=%d REFRESH=1|%s" % (
-                        "[x] " if index == self.selected else "", label, index,
-                        "primary" if index == self.selected else "secondary"))
-                send("button_group_end")
-            for key in CHECKS:
-                mark = "[OK] " if self.checks[key] else "[ ] "
-                # Prompt buttons use a single registered command; REFRESH is optional.
-                command = "PHOENIX_CHECK ITEM=%s VALUE=%d REFRESH=1" % (key, not self.checks[key])
-                send("button %s%s|%s|%s" % (mark, CHECK_TEXT[key], command,
-                                               "success" if self.checks[key] else "secondary"))
-            send("button Heat bed and nozzle to saved temperatures|PHOENIX_HEAT REFRESH=1|secondary")
-            send(discard)
-            if self._home_xy_mode() == "needs_choice":
-                send("button G28 X Y homes only X and Y|PHOENIX_HOME_XY MODE=G28 CONFIRM=1 REFRESH=1|primary")
-                send("button Do not home X and Y|PHOENIX_HOME_XY MODE=OFF CONFIRM=1 REFRESH=1|secondary")
-            if self._config_review_needed():
-                send("footer_button Config reviewed, prepare recovery|PHOENIX_PREPARE ACCEPT_CONFIG=1 REFRESH=1|primary")
-            else:
-                send("footer_button Prepare recovery|PHOENIX_PREPARE REFRESH=1|primary")
-        elif self.phase == "prepared":
-            point = self._heat_point()
-            extruder, bed = self._status("extruder"), self._status("heater_bed")
-            send("text Parked. Heat, prime and clean the nozzle here. Do not move XYZ.")
-            line = "Nozzle %.0f / %.0f C (saved %.0f)" % (extruder.get("temperature", 0.), extruder.get("target", 0.),
-                                                        point.get("extruder_target") or 0.)
-            if bed:
-                line += ", bed %.0f / %.0f C (saved %.0f)" % (bed.get("temperature", 0.), bed.get("target", 0.),
-                                                             point.get("bed_target") or 0.)
-            send("text " + line + ". Press Close and reopen PHOENIX_RECOVERY to refresh.")
-            if self.idle_saved is not None:
-                send("text Idle timeout is extended to %.0f min during recovery; heaters stay on. Stay with the printer."
-                     % (self.recovery_idle_timeout / 60.))
-            send("button Heat bed and nozzle to saved temperatures|PHOENIX_HEAT REFRESH=1|primary")
-            send("button_group_start")
-            send("button Extrude 10 mm|PHOENIX_PRIME LENGTH=10 REFRESH=1|secondary")
-            send("button Retract 2 mm|PHOENIX_PRIME LENGTH=-2 REFRESH=1|secondary")
-            send("button_group_end")
-            send("text Resume heats the bed first, then the nozzle, returns and continues.")
-            send(discard)
-            send("footer_button Cleaned; path clear; resume|PHOENIX_RESUME CLEANED=1 PATH_CLEAR=1 REFRESH=1|primary")
-        elif self.phase == "blocked":
-            send("text " + (self.error or "Recovery needs attention."))
-            send(discard)
+        self.prompt_open = self._recovering()
+        if self.prompt_open:
+            lines = recovery_screen(self.recovery, view, notice, self.selectable)
         else:
-            message = self.error or ({"idle": "No interrupted print to recover. Recording starts automatically when you print.",
-                                      "recording": "Your print is being recorded. No manual action is needed."}.get(
-                                      self.phase, "Phoenix is preparing the printer. Wait for this step to finish."))
-            send("text " + message)
-        send("footer_button Close|PHOENIX_CLOSE_PROMPT|secondary")
-        send("show")
+            lines = ["text " + (notice or self.error or {
+                "idle": "No interrupted print to recover. Recording starts automatically when you print.",
+                "recording": "Your print is being recorded. No manual action is needed."}.get(
+                    self.state, "Phoenix is starting to record."))]
+        for line in ["begin Phoenix %s - print recovery" % VERSION] + lines + [
+                "footer_button Close|PHOENIX_CLOSE_PROMPT|secondary", "show"]:
+            self.gcode.respond_raw("// action:prompt_" + line)
 
 
 def load_config(config):
-    phoenix = Phoenix(config)
-    phoenix.gcode.register_command("PHOENIX_CLOSE_PROMPT", phoenix._print_safe_command(
-        "CLOSE_PROMPT", lambda gcmd: phoenix.gcode.respond_raw("// action:prompt_end")))
-    return phoenix
+    return Phoenix(config)

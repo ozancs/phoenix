@@ -11,6 +11,7 @@ import klippy.extras.phoenix_core as core
 
 class StartupIOTests(unittest.TestCase):
     setUp = test_adapter.AdapterTests.setUp
+    saved_job = test_adapter.AdapterTests.saved_job
     interrupted = test_adapter.AdapterTests.interrupted
 
     def test_hash_drain_and_fsync_run_off_main_with_callback_progress(self):

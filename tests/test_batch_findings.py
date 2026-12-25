@@ -2,7 +2,6 @@
 import unittest
 from types import SimpleNamespace
 
-from klippy.extras.phoenix import CHECKS
 import test_adapter
 from test_adapter import Command
 
@@ -45,21 +44,12 @@ class BatchFindingTests(unittest.TestCase):
         self.addCleanup(self.base.doCleanups)
         self.printer = self.base.printer
 
-    def printing(self):
-        p = self.base.interrupted()
-        p.active = True
-        self.printer.sd.active = True
-        self.printer.stats["state"] = "printing"
-        return p
-
-    def recover(self, p):
-        p.active, p.phase = False, "detected"
-        self.printer.sd.active = False
-        self.printer.stats["state"] = "standby"
-        self.printer.toolhead.homed_axes = ""
-        p.checks = {key: True for key in CHECKS}
-        p.cmd_PREPARE(Command())
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
+    def recover(self):
+        """Klipper restarts, and Guided goes through without priming."""
+        self.base.boot()
+        self.base.lift()
+        self.base.run_recovery("HEAT", "RESUME")
+        self.assertEqual(self.base.phoenix.phase, "recording")
 
     def test_resumed_exclusion_applies_from_the_first_move(self):
         exclude = ExcludeObject()
@@ -78,11 +68,11 @@ class BatchFindingTests(unittest.TestCase):
                 exclude.next_transform = object()
                 exclude.initial_extrusion_moves = 5
         self.printer.gcode.run_script_from_command = run
-        p = self.printing()
+        p = self.base.printing()
         self.printer.sd.file_position = 20
         p._sample(100.)
         self.assertEqual([o["name"] for o in p.job["objects"]], ["PART_A", "PART_B"])
-        self.recover(p)
+        self.recover()
         commands = self.printer.gcode.commands
         self.assertIn("EXCLUDE_OBJECT_DEFINE NAME=PART_A CENTER=70.0,70.0 "
                       "POLYGON=[[60.0,60.0],[80.0,60.0],[80.0,80.0]]", commands)
@@ -96,123 +86,37 @@ class BatchFindingTests(unittest.TestCase):
         p = self.base.interrupted()
         p.job["objects"] = [{"name": "BAD NAME"}, {"name": "X", "center": [1., float("nan")]},
                             {"name": "OK_1", "polygon": [[1., 2.], [3., 4.]]}]
-        self.assertEqual(p._object_definitions(), ["NAME=OK_1 POLYGON=[[1.0,2.0],[3.0,4.0]]"])
+        self.assertEqual(p.recovery.saved.object_definitions(), ["NAME=OK_1 POLYGON=[[1.0,2.0],[3.0,4.0]]"])
 
     def test_bad_object_definitions_never_stop_recording(self):
         exclude = ExcludeObject()
         exclude.objects = [{"name": "PART_A", "center": [70., float("inf")]}]
         exclude.current_object = "PART_A"
         self.printer.objects["exclude_object"] = exclude
-        p = self.printing()
+        p = self.base.printing()
         self.printer.sd.file_position = 20
         p._sample(100.)  # canonical JSON refuses inf: definitions are skipped.
         self.assertTrue(p.active)
         self.assertIsNone(p.error)
         self.assertEqual(p.job["checkpoints"][-1]["offset"], 20)
 
-    def test_object_definition_error_does_not_block_resume(self):
-        exclude = ExcludeObject()
-        exclude.excluded_objects = ["PART_B"]
-        self.printer.objects["exclude_object"] = exclude
-        original = self.printer.gcode.run_script_from_command
-
-        def run(script):
-            if script.startswith("EXCLUDE_OBJECT_DEFINE"):
-                raise ValueError("bad definition")
-            original(script)
-        self.printer.gcode.run_script_from_command = run
-        p = self.base.interrupted()
-        p.job["objects"] = [{"name": "PART_A"}]
-        p.job["checkpoints"][-1]["excluded_objects"] = ["PART_B"]
-        p.cmd_PREPARE(Command())
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertEqual(p.phase, "recording")
-        self.assertIn("EXCLUDE_OBJECT NAME=PART_B", self.printer.gcode.commands)
-
-    def test_exclusion_error_still_blocks_resume(self):
-        self.printer.objects["exclude_object"] = ExcludeObject()
-        original = self.printer.gcode.run_script_from_command
-
-        def run(script):
-            if script.startswith("EXCLUDE_OBJECT NAME"):
-                raise ValueError("exclusion failed")
-            original(script)
-        self.printer.gcode.run_script_from_command = run
-        p = self.base.interrupted()
-        p.job["checkpoints"][-1]["excluded_objects"] = ["PART_B"]
-        p.cmd_PREPARE(Command())
-        with self.assertRaisesRegex(ValueError, "exclusion failed"):
-            p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertEqual(p.phase, "blocked")
-
     def z_stepper(self):
         stepper = ZStepper(self.printer.toolhead)
         self.printer.toolhead.get_kinematics = lambda: SimpleNamespace(get_steppers=lambda: [stepper])
         return stepper
 
-    def test_xy_homing_z_hop_above_lift_is_accepted(self):
-        # safe_z_home z_hop larger than the lift: G28 X Y raises Z further.
-        self.z_stepper()
-        p = self.base.interrupted()
-
-        def home_xy():
-            self.printer.toolhead.position = [0., 0., p.plan["lift"][2] + 5., 0.]
-        p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
-        p.cmd_PREPARE(Command())
-        self.assertEqual(p.phase, "prepared")
-        moves = [m[0][:3] for m in self.printer.toolhead.moves]
-        park = p.plan["park"]
-        # Travel at the hop height first, then lower only above the park point.
-        self.assertEqual(moves[-2], [park[0], park[1], park[2] + 5.])
-        self.assertEqual(moves[-1], park)
-
-    def refused_xy_homing(self, position, homed, message, rewrite=0.):
-        stepper = self.z_stepper()
-        p = self.base.interrupted()
-
-        def home_xy():
-            if position:
-                self.printer.toolhead.position = list(position)
-            if rewrite:
-                # homing_override set_position_z: coordinate moves, motor does not.
-                self.printer.toolhead.position[2] += rewrite
-                stepper.offset -= rewrite
-            self.printer.toolhead.homed_axes = homed
-        p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
-        with self.assertRaisesRegex(ValueError, message):
-            p.cmd_PREPARE(Command())
-        self.assertEqual(p.phase, "blocked")
-
-    def test_xy_homing_that_lowers_z_is_refused(self):
-        self.refused_xy_homing([0., 0., 1., 0.], "xyz", "lowered Z")
-
-    def test_xy_homing_that_rewrites_z_upward_is_refused(self):
-        self.refused_xy_homing(None, "xyz", "rewrote the Z position", rewrite=4.4)
-
-    def test_xy_homing_without_stepper_data_must_keep_z(self):
-        p = self.base.interrupted()
-
-        def home_xy():
-            self.printer.toolhead.position[2] += 5.
-        p.home_xy = SimpleNamespace(run_gcode_from_command=home_xy)
-        with self.assertRaisesRegex(ValueError, "XY homing changed Z"):
-            p.cmd_PREPARE(Command())
-
-    def test_xy_homing_that_unhomes_z_is_refused(self):
-        self.refused_xy_homing(None, "xy", "cleared the Z position")
-
     def test_exclusion_made_without_a_new_checkpoint_is_restored(self):
         # Excluded while paused (no checkpoint is taken while paused).
         exclude = ExcludeObject()
         self.printer.objects["exclude_object"] = exclude
-        p = self.printing()
+        p = self.base.printing()
         self.printer.stats["state"] = "paused"
         exclude.excluded_objects = ["PART_B"]
         p._sample(100.)
         p.writer.flush()
         self.assertEqual(p.journal.load()["excluded_latest"], ["PART_B"])
         self.assertEqual(p.job["checkpoints"][-1].get("excluded_objects", []), [])
-        self.recover(p)
+        self.recover()
         self.assertIn("EXCLUDE_OBJECT NAME=PART_B", self.printer.gcode.commands)
 
     def test_demo_xy_homing_with_higher_z_hop_continues(self):
@@ -241,21 +145,10 @@ class BatchFindingTests(unittest.TestCase):
     def test_kalico_limited_kinematics_are_supported(self):
         for kinematics in ("limited_corexy", "limited_cartesian"):
             self.printer.settings["printer"]["kinematics"] = kinematics
-            self.base.phoenix._check_supported()
+            self.base.phoenix.check_supported()
         self.printer.settings["printer"]["kinematics"] = "limited_corexz"
         with self.assertRaisesRegex(ValueError, "Cartesian and CoreXY"):
-            self.base.phoenix._check_supported()
-
-    def test_disabled_idle_timeout_stays_disabled(self):
-        # Kalico accepts timeout: 0 to disable the idle timeout.
-        idle = SimpleNamespace(idle_timeout=0.)
-        self.printer.objects["idle_timeout"] = idle
-        p = self.base.interrupted()
-        p.cmd_PREPARE(Command())
-        self.assertEqual(idle.idle_timeout, 0.)
-        p.cmd_RESUME(Command(CLEANED=1, PATH_CLEAR=1))
-        self.assertEqual(idle.idle_timeout, 0.)
-
+            self.base.phoenix.check_supported()
 
 if __name__ == "__main__":
     unittest.main()

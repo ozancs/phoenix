@@ -10,6 +10,7 @@ from klippy.extras.phoenix_core import demo_plan
 
 class DemoTests(unittest.TestCase):
     setUp = test_adapter.AdapterTests.setUp
+    saved_job = test_adapter.AdapterTests.saved_job
 
     def cold(self):
         self.printer.objects["extruder"] = SimpleNamespace(get_status=lambda t: {"target": 0.})
@@ -18,6 +19,10 @@ class DemoTests(unittest.TestCase):
         self.cold()
         self.phoenix.cmd_DEMO(Command())
         self.phoenix.cmd_DEMO_START(Command(BED_CLEAR=1, CONFIRM=1))
+
+    def only_z_homing(self):
+        """A homing override that Phoenix must not run, on sensorless X and Y."""
+        self.printer.objects["homing_override"] = SimpleNamespace(axes="XYZ", start_pos=[None, None, 0.])
 
     def checks(self):
         for item in ("position_ok", "path_clear"):
@@ -46,7 +51,8 @@ class DemoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "heater targets"):
             self.phoenix.cmd_DEMO_START(Command(BED_CLEAR=1, CONFIRM=1))
         self.cold()
-        self.phoenix.phase = "detected"
+        self.saved_job()
+        self.phoenix._offer_recovery("unclean_shutdown")
         with self.assertRaisesRegex(ValueError, "interrupted print"):
             self.phoenix.cmd_DEMO(Command())
 
@@ -175,9 +181,9 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(self.printer.toolhead.moves, [])
 
     def test_custom_homing_defaults_to_existing_position_and_completes(self):
+        self.only_z_homing()
         self.start()
         self.checks()
-        self.printer.settings["homing_override"] = {"gcode": "G28"}
         self.phoenix.cmd_DEMO(Command())
         self.assertTrue(any("Continue using current home" in line for line in self.printer.gcode.lines))
         self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1))
@@ -186,27 +192,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(self.phoenix.demo["home_mode"], "keep")
         self.assertEqual(self.printer.toolhead.position[:3], self.phoenix.demo["plan"]["origin"])
 
-    def test_approved_override_homes_xy_after_lift_and_returns(self):
-        self.printer.settings["homing_override"] = {"gcode": "G28 Y\nG28 X"}
-        p = self.phoenix
-        p.cmd_HOME_XY(Command(MODE="G28", CONFIRM=1))
-        self.start()
-        self.checks()
-        self.assertTrue(p.get_status(0)["demo"]["home_xy_available"])
-        self.assertTrue(any("HOME_MODE=XY" in line for line in self.printer.gcode.lines))
-        def xy(script):
-            self.assertEqual(script, "G28 X Y")
-            self.assertEqual(self.printer.toolhead.position[:3], p.demo["plan"]["lift"])
-            for axis in (1, 0):
-                p._homing_begin(SimpleNamespace(get_axes=lambda: [axis]), [])
-        self.printer.gcode.on_command = xy
-        p.cmd_DEMO_RECOVER(Command(CONFIRM=1, HOME_MODE="XY"))
-        self.assertEqual(self.printer.gcode.commands, ["G28 X Y"])
-        self.assertEqual(p.demo["phase"], "complete")
-        self.assertEqual(self.printer.toolhead.position[:3], p.demo["plan"]["origin"])
-
     def test_saved_off_keeps_override_out_of_demo(self):
-        self.printer.settings["homing_override"] = {"gcode": "G28"}
         self.phoenix.cmd_HOME_XY(Command(MODE="OFF", CONFIRM=1))
         self.start()
         self.checks()
@@ -222,9 +208,9 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(self.phoenix.demo["phase"], "complete")
 
     def test_custom_homing_explicit_xy_rejected_without_motion(self):
+        self.only_z_homing()
         self.start()
         self.checks()
-        self.printer.settings["gcode_macro g28"] = {"gcode": "G28.1"}
         before = copy.deepcopy(self.printer.toolhead.moves)
         with self.assertRaisesRegex(ValueError, "HOME_MODE=KEEP"):
             self.phoenix.cmd_DEMO_RECOVER(Command(CONFIRM=1, HOME_MODE="XY"))

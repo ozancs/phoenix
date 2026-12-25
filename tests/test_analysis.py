@@ -117,7 +117,7 @@ class AnalysisTests(unittest.TestCase):
             path.write_bytes(b"G1 X1\nG1 X2\n")
             identity = file_identity(path, directory)
             path.write_bytes(b"G1 X9\nG1 X2\n")
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with self.assertRaisesRegex(ValueError, "not the file"):
                 verify_file(identity, directory, 6)
 
     def test_checksummed_but_invalid_generation_falls_back(self):
@@ -130,18 +130,26 @@ class AnalysisTests(unittest.TestCase):
 
 class AnalysisAdapterTests(unittest.TestCase):
     setUp = test_adapter.AdapterTests.setUp
+    saved_job = test_adapter.AdapterTests.saved_job
     interrupted = test_adapter.AdapterTests.interrupted
 
     def test_analyze_is_read_only_and_shows_where_a_recovery_starts(self):
+        p = self.interrupted()
+        self.assertIn("not measured", self.text())
+        cmd = Command(DETAILS=1)
+        p.cmd_ANALYZE(cmd)
+        analysis = json.loads(cmd.messages[-1])
+        self.assertEqual(analysis["assumed_position"], [130., 100., 20.6])
+        self.assertEqual(analysis["position_source"], {"x": "recorded", "y": "recorded", "z": "recorded"})
+        self.assertEqual(analysis["candidate_resume_offset"], 20)
+        self.assertEqual(self.printer.gcode.commands, [])
+        self.assertEqual(self.printer.toolhead.moves, [])
+
+    def text(self):
         cmd = Command()
         self.phoenix.cmd_ANALYZE(cmd)
-        p = self.interrupted()
-        p.cmd_ANALYZE(cmd)
-        cmd.params["DETAILS"] = 1
-        p.cmd_ANALYZE(cmd)
-        self.assertIn("no saved print", cmd.messages[0])
-        self.assertIn("not measured", cmd.messages[1])
-        analysis = json.loads(cmd.messages[2])
-        self.assertEqual(analysis["assumed_position"][:3], [130., 100., 20.6])
-        self.assertEqual(analysis["candidate_resume_offset"], 20)
-        self.assertEqual(self.printer.toolhead.moves, [])
+        return cmd.messages[-1]
+
+    def test_analyze_without_a_saved_print(self):
+        self.assertIn("no saved print", self.text())
+        self.assertFalse(self.phoenix._analysis()["applicable"])
