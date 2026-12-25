@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.5.0 - 2026-12-25
+
+Recovery
+
+- One button per step. Recovery starts with a choice: Guided or Auto pilot. Guided shows only the next button: lift and home, heat, prime, start printing. You no longer press Lift and park twice, type G28 or wonder who heats the nozzle.
+- Auto pilot does the whole recovery after one confirmation, without priming. When the temperatures have settled it counts down 10 seconds, so that you can pick off ooze with tweezers. Cancel hands over to Guided at the step it had reached. It never starts by itself.
+- A cold nozzle is warmed to 150 °C before the lift, so that it comes free of the part.
+- Two checks instead of six: the part is stuck to the bed, and nothing is in the way.
+- Recovery no longer refuses for unrelated reasons. Changed printer settings, a mesh that cannot be rebuilt exactly, unknown G-code state, a removed fan or heater and an object that cannot be excluded again are shown as warnings, and recovery goes on. It stops only when there is no recovery point, the file is missing or different, the printer is not supported, the saved position cannot be reached, X/Y homing touched Z, or another print is running.
+- Phoenix finds out by itself how to home X and Y. It reads a `homing_override` or G28 macro without running it, and goes past it when it would touch Z. The question about G28 X Y is gone.
+- After a Klipper restart or with the motors switched off in the middle of a recovery, the recovery is offered again instead of being blocked.
+- Skew correction and thermal Z adjustment are restored.
+- Waiting for temperatures no longer blocks the console. Cancel, Discard and the heater controls work meanwhile.
+- A park point is no longer required.
+- A print that stopped with an error and goes on with M24 is recorded again.
+
+Recording
+
+- A checkpoint about every 0.5 seconds, also in dense prints, with far less load on the printer and far less disk writing. New option `checkpoint_interval`; `save_interval` in existing configs is ignored, because older installers set it to 2 seconds.
+- Recording no longer stops for the rest of a print because of skew correction, thermal Z adjustment, bed tilt, a mesh offset, an extra axis, a failed sample or a disk error.
+- `[force_move]` is no longer needed.
+- A damaged old record no longer blocks new prints.
+- A print on an unsupported configuration no longer erases a waiting recovery.
+
+For interfaces
+
+- New commands `PHOENIX_RECOVER`, `PHOENIX_LIFT` and `PHOENIX_CANCEL`, new status objects `recovery` and `recording_warning`. Existing commands and status fields still work. `PHOENIX_PREPARE`, `PHOENIX_HEAT` and `PHOENIX_RESUME` now return at once, so watch `phase`.
+
+Going back to 0.4.x: it cannot read recovery records of 0.5. Finish or discard a waiting recovery first.
+
 ## 0.4.19 - 2026-12-22
 
 - The empty-bed demo now offers Home X/Y after you confirm G28 X Y for recovery on a printer with a homing override. Keep remains available to skip homing.

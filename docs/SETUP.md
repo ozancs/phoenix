@@ -22,13 +22,32 @@ Open **PHOENIX_SETUP_GUIDE** from the macro list, or run `PHOENIX_SETUP`. In [Vo
 3. Save the current XY, or enter machine coordinates in the setup screen where available.
 4. Confirm that the bed and route are clear, then finish setup.
 
-The point is saved immediately; no SAVE_CONFIG or extra restart is needed. Normal tuning changes and software updates preserve it. A change to XYZ travel limits or kinematics requires a new review. Setup does not prove a route will be clear of every future print.
+The point is saved immediately; no SAVE_CONFIG or extra restart is needed. Normal tuning changes and software updates preserve it. A change to XYZ travel limits or kinematics requires a new review. Setup does not prove a route will be clear of every future print. Without a park point recovery still works, but the head stays where the lift and the homing leave it.
 
 Try **PHOENIX_DEMO** on the empty bed, then start with a small supervised print. After setup, recording starts and stops automatically with your print hooks.
+
+## Options
+
+The defaults in `phoenix.cfg` suit most printers.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `checkpoint_interval` | 0.5 | Seconds between checkpoints |
+| `release_temp` | 150 | Warm a cold nozzle to this before the lift (°C, never above the print temperature) |
+| `bed_soak` | 0 | Seconds to wait after the bed is hot, before the nozzle heats |
+| `autopilot_settle` | 15 | Auto pilot: seconds for the temperatures to settle |
+| `autopilot_countdown` | 10 | Auto pilot: seconds to clean the nozzle before printing starts |
+| `recovery_idle_timeout` | 3600 | Idle timeout while a recovery is running (seconds) |
+| `home_xy` | True | Home X and Y after the lift |
+| `home_xy_gcode` | | Your own routine instead of `G28 X Y`; it must leave Z alone |
+
+`save_interval` from older versions is accepted and ignored. You can delete it.
 
 ## Updates
 
 Update Phoenix through Moonraker Update Manager in [Voyager](https://github.com/ozancs/voyager-ui), Mainsail or Fluidd, then restart Klipper while idle. Updates do not require choosing the park point again unless its travel limits or kinematics changed.
+
+Phoenix 0.4.x cannot read the recovery records of 0.5. Finish or discard a waiting recovery before you go back to an older version.
 
 ## Custom installations
 

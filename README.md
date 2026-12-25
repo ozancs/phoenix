@@ -2,13 +2,13 @@
 <h1 align="center">Phoenix for Klipper</h1>
 <p align="center"><strong>Give your print a second chance.</strong></p>
 
-Phoenix helps you continue an interrupted Klipper print after a power cut or restart. It saves progress while you print, then guides you through checking the part, preparing the nozzle and returning to a saved point. No UPS or extra hardware required.
+Phoenix helps you continue an interrupted Klipper print after a power cut or restart. It saves progress about twice a second while you print. Afterwards one button per step brings the print back, or Auto pilot does it all after one confirmation. No UPS or extra hardware required.
 
 Use the guided recovery screens in [Voyager](https://github.com/ozancs/voyager-ui), or follow the prompts in Mainsail and Fluidd. After a one-time setup, Phoenix records automatically. You decide whether an interrupted print is worth recovering—and when to continue.
 
 ![How Phoenix works: record, interrupt, inspect, park and clean, then resume](docs/images/recovery-flow.svg)
 
-Recovery gives you time to check that the part is still attached and the axes have not moved, then clean and prime the nozzle at your chosen park point. Phoenix reheats and returns when you confirm. It never homes Z during recovery and never starts moving or heating just because the printer has restarted.
+In Guided you confirm that the part is still attached, then press one button each to lift and home, heat, prime and continue. Auto pilot does the same steps by itself, without priming, and counts down before it prints. Phoenix never homes Z during recovery and never starts moving or heating just because the printer has restarted.
 
 ## Recovery screens
 
@@ -18,15 +18,18 @@ Recovery gives you time to check that the part is still attached and the axes ha
 
 <sub>Voyager demo with example data. This window is part of Voyager; other interfaces do not show it.</sub>
 
-**Mainsail, Fluidd and KlipperScreen** use Phoenix through console commands. Run `PHOENIX_RECOVERY` and Phoenix opens a pop-up with the same checklist and buttons for heating, parking, priming, resuming and discarding. Each step is also a command:
+**Mainsail, Fluidd and KlipperScreen** use Phoenix through console commands. Run `PHOENIX_RECOVERY` and Phoenix opens a pop-up with the same steps and buttons. Each step is also a command:
 
 | Step | Command |
 |---|---|
 | Open recovery | `PHOENIX_RECOVERY` |
-| Heat bed and nozzle to the saved temperatures | `PHOENIX_HEAT` |
-| Lift and park (after the checklist in the pop-up) | `PHOENIX_PREPARE` |
+| Do everything after one confirmation | `PHOENIX_RECOVER MODE=AUTO CONFIRM=1` |
+| Or step by step: confirm the checks | `PHOENIX_CHECK ITEM=part_attached VALUE=1`, `PHOENIX_CHECK ITEM=path_clear VALUE=1` |
+| Lift, home X and Y, park | `PHOENIX_LIFT` |
+| Heat bed, chamber and nozzle to the saved temperatures | `PHOENIX_HEAT` |
 | Prime or retract at the park point | `PHOENIX_PRIME LENGTH=10` / `PHOENIX_PRIME LENGTH=-2` |
-| Resume the print | `PHOENIX_RESUME CLEANED=1 PATH_CLEAR=1` |
+| Return and continue the print | `PHOENIX_RESUME` |
+| Stop Auto pilot or a wait | `PHOENIX_CANCEL` |
 | Forget the interrupted print | `PHOENIX_DISCARD CONFIRM=1` |
 
 Want to see the flow first? Run **PHOENIX_DEMO** on an empty bed. It moves through a practice recovery without heating or extruding, using the part fan to signal the simulated warm-up. [Try the demo →](docs/DEMO.md)

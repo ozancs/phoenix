@@ -1,7 +1,8 @@
 # Empty-bed recovery demo
 
 Run `PHOENIX_DEMO` in the printer console. It opens a guided demonstration, not a
-real recovery. Opening it does not move anything. The normal print journal, saved
+real recovery. It rehearses the movements, not the buttons of Guided and Auto pilot.
+Opening it does not move anything. The normal print journal, saved
 park profile, source file and print statistics are not modified.
 
 1. Remove prints and other obstacles from the bed/travel area. Turn heater targets off.
@@ -12,12 +13,10 @@ park profile, source file and print statistics are not modified.
 4. Phoenix moves to that point and pauses as if a print had been interrupted. It
    does not actually cut power or invalidate the printer's known coordinates.
 5. Confirm the shown position and clear park/return route in the demo checklist.
-6. Choose **Home X/Y and continue** to lift and run `G28 X Y` before parking.
-   This option is available when recovery uses G28, including a confirmed
-   `homing_override` or G28 macro. Only use it if that routine is safe with
-   the bed clear and does not heat, probe or home Z. **Continue using current
-   home position** skips homing. An unconfirmed override, disabled XY homing
-   or a custom `home_xy_gcode` template offers only this second option.
+6. Choose **Home X/Y and continue** to lift and home X and Y before parking.
+   It homes the way a recovery would on this printer. Only use it if the
+   homing routine does not heat. **Continue using current home position** skips
+   homing, and is the only option when recovery cannot home X and Y.
    The demo parks, simulates warm-up, pulses the part fan three times, restores
    its previous speed and returns to the example point without extruding.
 7. Finish demo. The head stays at the demo point; no automatic return-to-home move.
