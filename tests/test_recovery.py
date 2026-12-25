@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -601,10 +602,6 @@ class HardStopTests(RecoveryCase):
                 path.unlink()
                 if data:
                     path.write_bytes(data)
-                    # Written within one clock tick of the original, a file of the same
-                    # size can keep the time and the inode; an edit by hand never does.
-                    later = path.stat().st_mtime_ns + 10**9
-                    os.utime(path, ns=(later, later))
                 p.recovery.inspect()
                 self.blocked(code, p)
                 path.write_bytes(original)
@@ -614,8 +611,14 @@ class HardStopTests(RecoveryCase):
                 self.assertEqual((p.phase, self.r["stage"]), ("detected", "offer"))
         self.assertEqual(self.printer.toolhead.moves, [])
 
+    def settled(self):
+        """The hash of a file is remembered only when it was not written just now."""
+        past = time.time_ns() - 60 * 10**9
+        os.utime(self.printer.sd.path, ns=(past, past))
+
     def test_unchanged_file_is_read_only_once(self):
         p = self.printing()
+        self.settled()
         with patch.object(core.hashlib, "sha256", wraps=core.hashlib.sha256) as sha:
             def whole_file_hashes():
                 return sum(not call.args for call in sha.call_args_list)
@@ -632,6 +635,7 @@ class HardStopTests(RecoveryCase):
         p = self.offered()
         original = self.printer.sd.path.read_bytes()
         self.printer.sd.path.write_bytes(original.replace(b"X100", b"X900"))
+        self.settled()
         with patch.object(core.hashlib, "sha256", wraps=core.hashlib.sha256) as sha:
             p.recovery.inspect()
             self.tick(60.)

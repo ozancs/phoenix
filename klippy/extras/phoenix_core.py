@@ -22,6 +22,8 @@ READABLE_SCHEMAS = (1, 2)
 LOG_LIMIT = 240
 # Job entries that log lines leave out: fixed for the whole job, or large.
 GENERATION_ONLY = ("file", "motion_config", "objects", "checkpoints")
+# Seconds after its last change in which the hash of a file is not remembered.
+JUST_WRITTEN = 2.
 
 
 class HardStop(ValueError):
@@ -40,10 +42,7 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-@functools.lru_cache(maxsize=4)
-def _file_sha256(path, size, mtime_ns, inode):
-    """The last three only tell versions of a file apart. An unchanged one is read once:
-    the nozzle must not rest on the part while a large file is hashed again."""
+def _read_sha256(path):
     sha = hashlib.sha256()
     with open(path, "rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -51,11 +50,25 @@ def _file_sha256(path, size, mtime_ns, inode):
     return sha.hexdigest()
 
 
+@functools.lru_cache(maxsize=4)
+def _file_sha256(path, size, mtime_ns, inode):
+    """The last three only tell versions of a file apart. An unchanged one is read once:
+    the nozzle must not rest on the part while a large file is hashed again."""
+    return _read_sha256(path)
+
+
+def _sha256_of(path, info):
+    # A file written a moment ago can change again without a new time on it.
+    if abs(time.time_ns() - info.st_mtime_ns) < JUST_WRITTEN * 10**9:
+        return _read_sha256(path)
+    return _file_sha256(str(path), info.st_size, info.st_mtime_ns, info.st_ino)
+
+
 def file_identity(path, root):
     path, root = Path(path).resolve(), Path(root).resolve()
     info = path.stat()
     return {"relative_path": path.relative_to(root).as_posix(), "size": info.st_size,
-            "sha256": _file_sha256(str(path), info.st_size, info.st_mtime_ns, info.st_ino)}
+            "sha256": _sha256_of(path, info)}
 
 
 def verify_file(identity, root, offset):
